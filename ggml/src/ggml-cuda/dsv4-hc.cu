@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "h100-post.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -367,6 +368,9 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_tensor * comb     = dst->src[3];
 
     // when fused, read the raw post weights from before the [SCALE ->] SIGMOID -> SCALE chain
+    if (gate_scale_out == nullptr && ggml_cuda_h100_post(ctx, dst)) {
+        return;
+    }
     const bool          gated = gate_scale_out != nullptr;
     const ggml_tensor * post  = gated
         ? (gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0])
