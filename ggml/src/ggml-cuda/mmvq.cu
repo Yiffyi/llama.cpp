@@ -1239,6 +1239,8 @@ static void mul_mat_vec_q_switch_fusion(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "h100-moe.cuh"
+#include "h100-vec8.cuh"
+#include "h100-q8-check.cuh"
 #endif
 
 template <ggml_type type>
@@ -1365,6 +1367,43 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int                     cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        static const int mode = [] {
+            const char * v = getenv("H100_VEC8");
+            return v ? atoi(v) : 0;
+        }();
+        const bool shape = (nrows_x == 8192 && ncols_x == 1280) ||
+                           (nrows_x == 5120 && (ncols_x == 640 || ncols_x == 512));
+        if (mode && shape && !ids && type_dst == GGML_TYPE_F32 && ncols_dst == 6 &&
+                !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale &&
+                !fusion.gate_scale && !fusion.shared_up && nchannels_x == 1 && nchannels_y == 1 &&
+                nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1 && stride_row_x == ncols_x/32 &&
+                stride_col_y >= ncols_x/32 && stride_col_dst == nrows_x && !((uintptr_t(vx) | uintptr_t(vy)) & 3) &&
+                cc == GGML_CUDA_CC_HOPPER && calc_nwarps(type, 6, table_id) == 2) {
+            const auto fast = [&](float * result) {
+                const auto * x = (const block_q8_0 *) vx;
+                const auto * y = (const block_q8_1 *) vy;
+                if (ncols_x == 1280) {
+                    h100_vec8<1280, 2><<<nrows_x/8, dim3(32, 4), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
+                } else if (ncols_x == 640) {
+                    h100_vec8<640, 4><<<nrows_x/8, dim3(32, 2), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
+                } else {
+                    h100_vec8<512, 4><<<nrows_x/4, dim3(32, 1), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
+                }
+            };
+            const auto ref = [&](float * result) {
+                mul_mat_vec_q<type, 6, false, false, false><<<nrows_x/2, dim3(32, 2), 0, stream>>>(
+                    vx, vy, ids, fusion, result, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+            };
+            h100_q8_dispatch(mode, "H100VEC8", ncols_x, nrows_x, (float *) dst, stream, fast, ref);
+            return;
+        }
+    }
+#endif
 
     const bool has_ids = ids != nullptr;
 

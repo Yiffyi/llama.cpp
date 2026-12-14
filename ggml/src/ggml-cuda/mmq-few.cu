@@ -8,6 +8,10 @@
 
 #include <type_traits>
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-q8-check.cuh"
+#endif
+
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
 
@@ -715,7 +719,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool half_stage = false>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
@@ -737,7 +741,7 @@ static __global__ void mul_mat_q_few(
 
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
-    constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4);
+    constexpr int  nunits_stage = half_stage ? 1 : mmq_few_nunits_stage(type, ncg, nmt, fp4);
     constexpr int  nstages      = mmq_few_nstages(type);
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
@@ -752,8 +756,16 @@ static __global__ void mul_mat_q_few(
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
     const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
     const int  row0     = ksplit ? row0_blk : row0_blk + threadIdx.y*nrows;
-    const int  iu_begin = ksplit ? nunits_stage*threadIdx.y : 0;
-    const int  iu_step  = ksplit ? nunits_stage*nwarps : nunits_stage;
+    // In the smaller SM90 ring, each warp still owns a pair of adjacent
+    // units. Alternate a single step with a jump to the next pair, keeping
+    // both the MMA order and cross-warp accumulation exactly the same.
+    static_assert(!half_stage || (type == GGML_TYPE_Q8_0 && nstages == 2 && !has_ids &&
+                  mmq_few_nunits_stage(type, ncg, nmt, fp4) == 2));
+    const int iu_begin = ksplit ? (half_stage ? 2 : nunits_stage)*threadIdx.y : 0;
+    const int iu_step  = ksplit ? nunits_stage*nwarps : nunits_stage;
+    const auto next_unit = [&](int i) {
+        return i + (half_stage ? ((i & 1) ? 2*nwarps - 1 : 1) : iu_step);
+    };
 
     const int channel_dst = blockIdx.y;
     const int sample_dst  = blockIdx.z;
@@ -862,14 +874,14 @@ static __global__ void mul_mat_q_few(
 
     float sum[nmt][ncg][4] = {{{0.0f}}};
 
-    for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
-        const int iu_load = iu0 + (nstages - 1)*iu_step;
+    for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 = next_unit(iu0)) {
+        const int iu_load = half_stage ? next_unit(iu0) : iu0 + (nstages - 1)*iu_step;
         if (iu_load < nunits) {
             load_stage((iter + nstages - 1) % nstages, iu_load);
         }
         cp_async_commit_group();
 
-        const bool has_next = iu0 + iu_step < nunits;
+        const bool has_next = next_unit(iu0) < nunits;
 
         cp_async_wait_group<nstages - 1>();
         ggml_cuda_syncwarp();
@@ -893,7 +905,7 @@ static __global__ void mul_mat_q_few(
                 }
             }
             if (has_next) {
-                load_y(yf[k], iu0 + iu_step + k);
+                load_y(yf[k], next_unit(iu0) + k);
             }
         }
 
@@ -1334,11 +1346,33 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
     const size_t ts_dst = ggml_type_size(dst->type);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
-        (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
-        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
-        (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
-        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
+    const auto launch = [&](auto kernel, const ggml_cuda_kernel_launch_params & cfg, void * out) {
+        ggml_cuda_kernel_launch(kernel, cfg,
+            (const char *) src0->data, src1_q, y_scale, x_scale, out,
+            nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
+            (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
+            (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
+    };
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q8_0 && ncg == 1 && nmt == 1 && !has_ids && !fp4) {
+        static const int mode = [] {
+            const char * v = getenv("H100_Q8");
+            return v ? atoi(v) : 0;
+        }();
+        if (mode && ne1 == 6 && ne01 == 5120 && ne00 == 2048 && ne12 == 1 && ne13 == 1 &&
+                ne02 == 1 && ne03 == 1 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
+            constexpr int bytes = MMQ_FEW_NWARPS*mmq_few_nstages(type)*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1);
+            static_assert(bytes <= 48*1024);
+            const ggml_cuda_kernel_launch_params small(block_nums, block_dims, bytes, stream);
+            h100_q8_dispatch(mode, "H100Q8", ne00, ne01, (float *) dst->data, stream,
+                [&](float * out) { launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, true>, small, out); },
+                [&](float * out) { launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params, out); });
+            return;
+        }
+    }
+#endif
+    launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params, dst->data);
 }
 
 static int mmq_few_ncg(const int64_t ncols) {
