@@ -5,7 +5,6 @@ here=$(dirname "$(realpath "$0")")
 : "${MODEL:?Set MODEL to the first local GGUF shard}"
 : "${DRAFT_MODEL:?Set DRAFT_MODEL to a standalone DSpark GGUF with matching embeddings and output head}"
 [[ -r $MODEL && -r $DRAFT_MODEL ]] || { echo 'Check model paths' >&2; exit 2; }
-if [[ ${SLOTS:-1} == 1 ]]; then export H100_MOE_J=${H100_MOE_J:-32}; fi
 source "$here/settings.sh"
 server=${SERVER:-"$here/../../build/bin/llama-server"}
 [[ -x $server ]] || { echo "Build llama-server or set SERVER to an executable" >&2; exit 2; }
@@ -17,8 +16,8 @@ if (( slots == 1 )); then
     batch=${BATCH:-8192}
     ubatch=${UBATCH:-2048}
 else
-    batch=${BATCH:-4096}
-    ubatch=${UBATCH:-768}
+    batch=${BATCH:-7168}
+    ubatch=${UBATCH:-1792}
     export HUIHUI_PREFILL_PER_DECODE=${MIXED_PREFILL:-$ubatch}
     export HUIHUI_SHORT_FIRST=${SHORT_FIRST:-1}
     export HUIHUI_DECODE_BURST=${DECODE_BURST:-24}
