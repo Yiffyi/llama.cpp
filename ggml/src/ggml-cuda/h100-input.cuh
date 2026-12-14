@@ -104,3 +104,31 @@ static bool ggml_backend_cuda_input_pack(ggml_backend_t *      ranks,
     }
     return true;
 }
+
+// Store each feature in its original batch row. Most microbatches form
+// one consecutive run. Keep arbitrary reordering valid for interleaved
+// sessions, including unaligned prompt tails.
+static void ggml_backend_cuda_write_features(ggml_backend_t      backend,
+                                             const ggml_tensor * src,
+                                             ggml_tensor *       dst,
+                                             const int32_t *     rows,
+                                             size_t              n,
+                                             size_t              offset) {
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    const size_t width = ggml_nbytes(src) / n;
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && width * n == ggml_nbytes(src) &&
+                offset + width <= dst->nb[1] && ggml_is_contiguous(dst) &&
+                ggml_backend_buffer_get_type(dst->buffer) == ggml_backend_cuda_buffer_type(ctx->device));
+    for (size_t i = 0; i < n;) {
+        size_t end = i + 1;
+        while (end < n && int64_t(rows[end]) == int64_t(rows[end - 1]) + 1) {
+            ++end;
+        }
+        GGML_ASSERT(rows[i] >= 0 && rows[end - 1] < dst->ne[1]);
+        CUDA_CHECK(cudaMemcpy2DAsync((char *) dst->data + dst->nb[1] * rows[i] + offset, dst->nb[1],
+                                     (const char *) src->data + width * i, width, width, end - i,
+                                     cudaMemcpyDeviceToDevice, ctx->stream()));
+        i = end;
+    }
+}

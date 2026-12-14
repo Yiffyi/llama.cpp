@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-backend-meta.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -2225,8 +2226,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-bool ggml_backend_meta_can_async_input(const ggml_tensor * tensor);
-
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
@@ -2355,8 +2354,6 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 
 // A single pinned staging area belongs to each meta backend. Only batch a
 // complete set of host reads, under the existing one-copy lifetime rule.
-bool ggml_backend_meta_pack_input(ggml_backend_t backend, int n, ggml_tensor * const * src, ggml_tensor * const * dst);
-
 static bool ggml_backend_sched_pack_input(ggml_backend_sched_t sched, ggml_backend_sched_split * split) {
     static const bool enabled = [] {
         const char * v = getenv("H100_INPUT_PACK");

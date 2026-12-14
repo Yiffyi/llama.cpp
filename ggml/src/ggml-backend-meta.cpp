@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-backend-meta.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
@@ -2275,6 +2276,40 @@ bool ggml_backend_meta_pack_input(ggml_backend_t backend, int n, ggml_tensor * c
         return false;
     }
     return pack(ranks, n, src, out, ggml_backend_buffer_get_base(ctx->input_pack.get()), bytes);
+}
+
+using ggml_feature_writer = void (*)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, const int32_t *, size_t, size_t);
+static ggml_feature_writer get_feature_writer(ggml_backend_t backend) {
+    return (ggml_feature_writer) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+            ggml_backend_get_device(backend)), "ggml_backend_cuda_write_features");
+}
+
+ggml_backend_t ggml_backend_meta_feature_writer(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_meta(backend) || ggml_backend_meta_n_backends(backend) != 4) {
+        return nullptr;
+    }
+    auto local = ggml_backend_meta_simple_backend(backend, 3);
+    return get_feature_writer(local) ? local : nullptr;
+}
+
+void ggml_backend_meta_write_features(ggml_backend_t backend, ggml_backend_t writer, const ggml_tensor * src,
+        ggml_tensor * dst, const int32_t * rows, size_t n, size_t offset, bool check) {
+    GGML_ASSERT(ggml_backend_meta_feature_writer(backend) == writer && ggml_backend_meta_can_async_input(src));
+    auto * mirror = ggml_backend_meta_buffer_simple_tensor(src, 3);
+    GGML_ASSERT(ggml_is_contiguous(mirror) && ggml_nbytes(mirror) == ggml_nbytes(src));
+    get_feature_writer(writer)(writer, mirror, dst, rows, n, offset);
+    if (check) {
+        // Compare to the rank that the normal host extraction reads.
+        const size_t width = ggml_nbytes(src)/n;
+        std::vector<char> ref(ggml_nbytes(src)), out(width);
+        ggml_backend_tensor_get_async(backend, src, ref.data(), 0, ref.size());
+        ggml_backend_synchronize(backend);
+        for (size_t j = 0; j < n; j++) {
+            ggml_backend_tensor_get(dst, out.data(), rows[j]*dst->nb[1] + offset, width);
+            GGML_ASSERT(memcmp(out.data(), ref.data() + width*j, width) == 0);
+        }
+        GGML_LOG_INFO("H100BRIDGE identical: n=%zu values=%zu\n", n, ggml_nelements(src));
+    }
 }
 
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
