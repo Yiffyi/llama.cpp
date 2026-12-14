@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -1657,6 +1658,88 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// Very tall strided transfers from a pageable mmap are slow.
+// Stage the split of a large DSV4.1 expert tensor into bounded
+// contiguous chunks, using disjoint ranges on each CUDA device.
+// Resolve all meta tensors before starting any worker. The parent
+// keeps ownership of the mapped input until all uploads complete.
+static bool ggml_backend_meta_upload_experts(ggml_backend_buffer_t buffer,
+                                             ggml_tensor * tensor,
+                                             const void * data,
+                                             size_t offset,
+                                             size_t size,
+                                             size_t n_bufs,
+                                             const ggml_backend_meta_split_state & split_state,
+                                             size_t chunk_size_full,
+                                             int64_t i_stop) {
+    static const int stage = [] {
+        const char * opt = getenv("H100_LOAD_PACK");
+        return opt ? atoi(opt) : 0;
+    }();
+    if (!(stage && n_bufs == 4 && tensor->type == GGML_TYPE_MXFP4 && tensor->ne[2] == 384 &&
+            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            size >= (32u << 20) && offset == 0 && size == ggml_nbytes(tensor))) {
+        return false;
+    }
+    ggml_tensor * shards[4];
+    size_t total = 0;
+    for (int j = 0; j < 4; ++j) {
+        auto * shard = shards[j] = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        const size_t stride = shard->nb[split_state.axis + 1];
+        total += stride;
+        if (stride == 0 || !ggml_is_contiguous(shard) || ggml_nbytes(shard) != stride*size_t(i_stop) ||
+                strncmp(ggml_backend_buffer_name(shard->buffer), "CUDA", 4) != 0) {
+            return false;
+        }
+    }
+    if (total != chunk_size_full) {
+        return false;
+    }
+    size_t offset_j = 0;
+
+    const char * workers = getenv("H100_LOAD_GROUPS");
+    const int groups = workers ? std::min(8, std::max(1, atoi(workers))) : 4;
+    constexpr size_t limit = 4u << 20;
+    std::vector<std::future<void>> jobs(4*groups);
+    const bool check = stage == 2 && strncmp(tensor->name, "blk.0.", 6) == 0;
+    for (int j = 0; j < 4; ++j) {
+        ggml_tensor * shard = shards[j];
+        const size_t step = shard->nb[split_state.axis + 1];
+        const char * src = (const char *) data + offset_j;
+        for (int group = 0; group < groups; ++group) {
+            const int idx = j*groups + group;
+            jobs[idx] = std::async(std::launch::async | std::launch::deferred, [=] {
+                const size_t rows = std::max<size_t>(1, limit/step);
+                std::unique_ptr<char[]> tmp(new char[rows*step]);
+                std::unique_ptr<char[]> ref(check ? new char[rows*step] : nullptr);
+                const size_t beg = size_t(i_stop)*group/groups;
+                const size_t end = size_t(i_stop)*(group+1)/groups;
+                for (size_t i = beg; i < end; i += rows) {
+                    const size_t count = std::min(rows, end-i);
+                    for (size_t r = 0; r < count; ++r) {
+                        memcpy(tmp.get() + r*step, src + (i+r)*chunk_size_full, step);
+                    }
+                    ggml_backend_tensor_set(shard, tmp.get(), i*step, count*step);
+                    if (check) {
+                        ggml_backend_tensor_get(shard, ref.get(), i*step, count*step);
+                        for (size_t r = 0; r < count; ++r) {
+                            GGML_ASSERT(memcmp(ref.get() + r*step, src + (i+r)*chunk_size_full, step) == 0);
+                        }
+                    }
+                }
+            });
+        }
+        offset_j += step;
+    }
+    for (auto & job : jobs) {
+        job.get();
+    }
+    if (check) {
+        GGML_LOG_INFO("H100 load check: %s %zu bytes match the mapped source\n", tensor->name, size);
+    }
+    return true;
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -1734,6 +1817,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
             size_t offset_j = 0;
+            if (ggml_backend_meta_upload_experts(buffer, tensor, data, offset, size, n_bufs, split_state, chunk_size_full, i_stop)) {
+                return;
+            }
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                 const size_t chunk_size_j = simple_tensor->nb[split_state.axis + 1];
