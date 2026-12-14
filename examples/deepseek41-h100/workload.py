@@ -58,8 +58,11 @@ def run(tag, kinds, rounds, temperature, effort):
                 result.write_text(json.dumps(rows, indent=2) + "\n")
     for kind in kinds:
         selected = [r for r in rows if r["kind"] == kind]
-        tokens = sum(r["predicted_n"] for r in selected)
-        tg = 1000 * tokens / sum(r["predicted_ms"] for r in selected)
+        # The first token comes from the last prefill pass. Use the same
+        # number of decode steps as server_slot_stats::n_gen_steps().
+        steps = sum(max(0, r["predicted_n"] - 1) for r in selected)
+        elapsed_ms = sum(r["predicted_ms"] for r in selected)
+        tg = 1000 * steps / elapsed_ms if elapsed_ms else 0.0
         median = statistics.median(r["predicted_per_second"] for r in selected)
         stopped = sum(r["finish_reason"] == "stop" for r in selected)
         print(
