@@ -414,8 +414,8 @@ void ggml_cuda_mul_mat_q(
         const char * v = getenv("H100_MXPP");
         return v ? atoi(v) : 0;
     }();
-    const bool expert_shape = (ne00 == 5120 && (ne01 == 640 || ne01 == 512)) ||
-                              (ne01 == 5120 && (ne00 == 640 || ne00 == 512));
+    const bool expert_shape = (ne00 == 5120 && (ne01 == 640 || ne01 == 512 || ne01 == 576)) ||
+                              (ne01 == 5120 && (ne00 == 640 || ne00 == 512 || (ne00 == 576 && !(uintptr_t(src0_d) & 15))));
     if (fast_mx && expert_shape && cc == GGML_CUDA_CC_HOPPER && !fusion && !use_native_fp4 &&
             src0->type == GGML_TYPE_MXFP4 && dst->type == GGML_TYPE_F32 && J_best == 32 &&
             ne02 == 384 && ne03 == 1 && ne13 == 1 && n_expert_used == 6 && ne12 >= 32 && ne12 <= 16384 &&
@@ -474,7 +474,7 @@ bool ggml_cuda_h100_mx_gate(ggml_backend_cuda_context & ctx, ggml_tensor * up, g
     const ggml_tensor * ids = up->src[2];
     constexpr int K = 5120, E = 384, U = 6, J = 32;
     if (!mode || x->type != GGML_TYPE_MXFP4 || y->ne[2] < 1024 || y->ne[2] > 16384 ||
-            x->ne[0] != K || (x->ne[1] != 640 && x->ne[1] != 512) || x->ne[2] != E || x->ne[3] != 1 ||
+            x->ne[0] != K || (x->ne[1] != 640 && x->ne[1] != 512 && x->ne[1] != 576) || x->ne[2] != E || x->ne[3] != 1 ||
             y->type != GGML_TYPE_F32 || y->ne[0] != K || y->ne[1] != 1 || y->ne[3] != 1 ||
             ids->type != GGML_TYPE_I32 || ids->ne[0] != U || ids->ne[1] != y->ne[2] || !ggml_is_matrix(ids) ||
             ids->nb[0] != sizeof(int) || ids->nb[1] % sizeof(int) || ids->nb[1] > INT_MAX ||

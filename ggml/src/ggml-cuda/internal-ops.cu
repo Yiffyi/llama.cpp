@@ -753,10 +753,36 @@ struct ggml_cuda_internal_op {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "h100-rows.cuh"
+
+// Reinsert one quarter of each vocabulary row into a zero-filled tensor.
+// The meta backend performs an FP32 reduction of the disjoint slices.
+static __global__ void h100_draft_join_kernel(const float4 * src, float4 * dst, int rank, int n) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        const int col = i / 32320, row = (i % 32320) - rank * 8080;
+        dst[i] = unsigned(row) < 8080 ? src[col * 8080 + row] : make_float4(0, 0, 0, 0);
+    }
+}
+static bool h100_draft_join_ok(const ggml_tensor * op) {
+    // supported() can see either the logical tensor or the local shard.
+    const auto * src = op->src[0];
+    return op->type == GGML_TYPE_F32 && op->ne[0] == 129280 && ggml_is_matrix(op) && ggml_is_contiguous(op) &&
+           src && src->type == GGML_TYPE_F32 && op->ne[1] == src->ne[1] && ggml_is_matrix(src) &&
+           (src->ne[0] == 32320 || src->ne[0] == 129280) && ggml_is_contiguous(src);
+}
+static void h100_draft_join(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int rank = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+    GGML_ASSERT(rank >= 0 && rank < 4 && dst->src[0]->ne[0] == 32320);
+    const int n = ggml_nelements(dst)/4;
+    h100_draft_join_kernel<<<(n+255)/256, 256, 0, ctx.stream()>>>(
+        (const float4 *)dst->src[0]->data, (float4 *) dst->data, rank, n);
+}
+
 #endif
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    { "ggml_internal_dspark_join", h100_draft_join_ok, h100_draft_join },
     { "ggml_internal_dsv41_candidates", ggml_cuda_h100_candidates_supported, ggml_cuda_h100_candidates },
     { "ggml_internal_dsv41_all", h100_all_supported, h100_all_forward },
     { "ggml_internal_dsv41_rows", h100_rows_supported, h100_rows_forward },

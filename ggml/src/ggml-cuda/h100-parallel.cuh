@@ -1,4 +1,6 @@
 #pragma once
+#include "h100-verify.cuh"
+
 #include <atomic>
 
 // The current residual is collapsed with the PRE vector from the
@@ -30,10 +32,11 @@ struct h100_parallel_mix {
         if (t[0]->op != GGML_OP_DSV4_HC_POST || t[1]->op != GGML_OP_RESHAPE || t[1]->src[0] != t[0] ||
             t[19]->op != GGML_OP_DSV4_HC_PRE || t[19]->src[0] != t[0] || !ggml_is_contiguous(t[0]) ||
             t[0]->type != GGML_TYPE_F32 || !ggml_is_3d(t[0]) || t[0]->ne[0] != 5120 || t[0]->ne[1] != 4 ||
-            t[0]->ne[2] != 6 || t[2]->op != GGML_OP_RMS_NORM || t[2]->src[0] != t[1] || t[3]->op != GGML_OP_MUL_MAT ||
-            t[3]->src[1] != t[2] || t[4]->op != GGML_OP_VIEW || t[11]->op != GGML_OP_DSV4_HC_COMB ||
-            t[11]->src[0] != t[3] || t[12]->op != GGML_OP_VIEW || t[2]->type != GGML_TYPE_F32 || t[2]->ne[0] != 20480 ||
-            t[2]->ne[1] != 6 || t[3]->type != GGML_TYPE_F32 || t[3]->ne[0] != 24 || t[3]->ne[1] != 6 ||
+            !h100_verify_width(t[0]->ne[2]) || t[2]->op != GGML_OP_RMS_NORM || t[2]->src[0] != t[1] ||
+            t[3]->op != GGML_OP_MUL_MAT || t[3]->src[1] != t[2] || t[4]->op != GGML_OP_VIEW ||
+            t[11]->op != GGML_OP_DSV4_HC_COMB || t[11]->src[0] != t[3] || t[12]->op != GGML_OP_VIEW ||
+            t[2]->type != GGML_TYPE_F32 || t[2]->ne[0] != 20480 || t[2]->ne[1] != t[0]->ne[2] ||
+            t[3]->type != GGML_TYPE_F32 || t[3]->ne[0] != 24 || t[3]->ne[1] != t[0]->ne[2] ||
             t[3]->src[0]->type != GGML_TYPE_F32 || !ggml_is_matrix(t[2]) || !ggml_is_matrix(t[3]) ||
             !ggml_is_contiguous(t[2]) || !ggml_is_contiguous(t[3]) || !ggml_node_has_n_uses(g, 2, 1) ||
             !ggml_node_has_n_uses(g, 3, 3) || t[3]->src[0]->ne[0] != 20480 || t[3]->src[0]->ne[1] != 24 ||

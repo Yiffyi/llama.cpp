@@ -12,7 +12,7 @@
 // interleaved exponent and nibble bytes without a global repack. The
 // weight and matching Q8_1 activation stay in shared memory, and all
 // 32-element dot products accumulate in the same order as generic MMQ.
-template <int J, bool paired, bool wide>
+template <int J, bool paired, bool wide, bool tail = false>
 static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
                                  const block_q8_1_mmq * __restrict__ y,
                                  const int * __restrict__ ids,
@@ -25,13 +25,13 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
                                  const block_mxfp4 * __restrict__ gate,
                                  float limit) {
 #if defined(CP_ASYNC_AVAILABLE)
-    constexpr int W = wide ? 2 : 4, S = 2;
+    constexpr int W = tail ? 4 : (wide ? 2 : 4), S = 2;
     using namespace ggml_cuda_mma;
     using A         = tile<16, 8, int>;
     using B         = tile<8, 8, int>;
     using C         = tile<16, 8, int>;
-    constexpr int r = W * 16, rows = paired ? r / 2 : r, chunk = 4, elem = wide ? 20 : 17, xs = r * elem, ys = 36 * J,
-                  sz = xs + ys;
+    constexpr int r = W * 16, rows = paired ? r / 2 : r, chunk = 4, elem = tail ? 24 : (wide ? 20 : 17), xs = r * elem,
+                  ys = 36 * J, sz = xs + ys;
     extern __shared__ int st_mxpp[];
     const int ix = blockIdx.x % (m / rows), iy = blockIdx.x / (m / rows), tx = threadIdx.x, tw = threadIdx.y,
               tid = tx + tw * 32;
@@ -48,7 +48,7 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
     x += (ts.expert * m + row) * (k / 32);
     y += ts.col_low;
     ids += ts.col_low;
-    const int loops = k / 128;
+    const int loops = tail ? 5 : k / 128;
     // The rounded tail of the last activation tile is allocated and
     // padded by the MMQ caller. Only columns in [col_low,col_high)
     // can access ids or write results.
@@ -62,11 +62,18 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
 #    pragma unroll
             for (int j = 0; j < (wide ? xs / 4 : xs); j += W * 32) {
                 const int     v    = tid + j;
-                constexpr int step = wide ? 5 : 17;
+                constexpr int step = tail ? 6 : (wide ? 5 : 17);
                 if (v < step * r) {
                     const int   rr = v / step, c = v % step;
                     const int * src = (paired && rr >= rows ? g : q) + (rr % rows) * (k / 128 * 17);
-                    if constexpr (wide) {
+                    if constexpr (tail) {
+                        // 18 blocks per row. The last iteration only uses
+                        // the first 34 bytes. End a row on its containing
+                        // 16-byte sector, including the allocation boundary.
+                        const int * base = (const int *) (uintptr_t(x + rr * 18 + i * 4) & ~uintptr_t(15));
+                        const bool  need = i < 4 ? c < 5 + (((rr * 2 + i * 4) & 15) > 12) : c < 3;
+                        cp_async_cg_16<0>(addr + 16 * v, base + (need ? 4 * c : 0));
+                    } else if constexpr (wide) {
                         // Five aligned copies span a 68-byte run. Each tile
                         // starts and ends on a 16-byte boundary, so even
                         // its last row cannot read past the allocation.
@@ -92,6 +99,7 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
     for (int i = 0; i < S - 1; i++) {
         stage(i);
     }
+#    pragma unroll 1
     for (int i = 0; i < loops; i++) {
         stage(i + S - 1);
         cp_async_wait_group<S - 1>();
@@ -104,14 +112,18 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
         for (int b = 0; b < 4; b++) {
 #    pragma unroll
             for (int l = 0; l < 2; l++) {
+                if (tail && b >= 2 && i == 4) {
+                    continue;
+                }
                 const int   rr     = tw * 16 + l * 8 + tx / 4;
-                const int   shift  = wide ? (i + rr * loops) & 3 : 0;
+                const int   off    = tail ? ((rr * 2 + i * 4) & 15) + b : b;
+                const int   shift  = tail ? off >> 2 : (wide ? (i + rr * loops) & 3 : 0);
                 const int * w      = buf + rr * elem + 4 * b + shift;
                 // Four consecutive 17-byte blocks start at byte offsets
                 // 0..3 in the first word. At offset 3 the first
                 // four bytes of packed nibbles occupy the next word.
-                d[b][l]            = ggml_cuda_e8m0_to_fp32(uint8_t((uint32_t) *w >> (b * 8))) * .5f;
-                const unsigned raw = __funnelshift_rc(w[tx % 4], w[(tx % 4) + 1], 8 * (b + 1));
+                d[b][l]            = ggml_cuda_e8m0_to_fp32(uint8_t((uint32_t) *w >> ((off & 3) * 8))) * .5f;
+                const unsigned raw = __funnelshift_rc(w[tx % 4], w[(tx % 4) + 1], 8 * ((off & 3) + 1));
                 const auto     val = get_int_from_table_16(raw, kvalues_mxfp4);
                 aa[b].x[l]         = val.x;
                 aa[b].x[l + 2]     = val.y;
@@ -121,6 +133,9 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
         for (int j = 0; j < J / 8; j++) {
 #    pragma unroll
             for (int b = 0; b < 4; b++) {
+                if (tail && b >= 2 && i == 4) {
+                    continue;
+                }
                 B bb;
                 load_generic(bb, yy + 36 * j * 8 + 4 + b * 8, 36);
                 C cc;
@@ -187,7 +202,12 @@ static void h100_mxpp_launch(const block_mxfp4 *               x,
         const char * v = getenv("H100_MX_WIDE");
         return v && atoi(v);
     }();
-    if (wide && !((uintptr_t(x) | uintptr_t(gate)) & 15)) {
+    if (k == 576) {
+        GGML_ASSERT(!paired && !(uintptr_t(x) & 15) && m == 5120);
+        constexpr size_t smem = 2 * (64 * 24 + 32 * 36) * sizeof(int);
+        h100_mxpp<32, false, true, true><<<ntj *(m / 64), dim3(32, 4), smem, stream>>>(
+            x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+    } else if (wide && !((uintptr_t(x) | uintptr_t(gate)) & 15)) {
         constexpr size_t smem = 2 * (32 * 20 + 32 * 36) * sizeof(int);
         h100_mxpp<32, paired, true><<<ntj *(m / (paired ? 16 : 32)), dim3(32, 2), smem, stream>>>(
             x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);

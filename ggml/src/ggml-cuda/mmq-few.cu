@@ -1,3 +1,4 @@
+#include "h100-verify.cuh"
 #include "mmq-few.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
@@ -1372,7 +1373,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
             const char * v = getenv("H100_Q8");
             return v ? atoi(v) : 0;
         }();
-        if (mode && ne1 == 6 && ne01 == 5120 && ne00 == 2048 && ne12 == 1 && ne13 == 1 &&
+        if (mode && h100_verify_width(ne1) && ne01 == 5120 && ne00 == 2048 && ne12 == 1 && ne13 == 1 &&
                 ne02 == 1 && ne03 == 1 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
                 ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
             constexpr int bytes = MMQ_FEW_NWARPS*mmq_few_nstages(type)*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1);
@@ -1380,7 +1381,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
             const ggml_cuda_kernel_launch_params small(block_nums, block_dims, bytes, stream);
             h100_q8_dispatch(mode, "H100Q8", ne00, ne01, (float *) dst->data, stream,
                 [&](float * out) { launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, true>, small, out); },
-                [&](float * out) { launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params, out); });
+                [&](float * out) { launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params, out); }, ne1);
             return;
         }
     }
@@ -1718,7 +1719,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q4_K:   return 4;
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
-        case GGML_TYPE_Q8_0:   return 5;
+        case GGML_TYPE_Q8_0:   return (cc == GGML_CUDA_CC_HOPPER && h100_narrow_mmq()) ? 2 : 5;
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;
@@ -1783,12 +1784,12 @@ bool ggml_cuda_h100_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_
     }();
     if (!mode || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_HOPPER ||
             !b || a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || a->src[1] != b->src[1] ||
-            !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || a->ne[0] != 512 || a->ne[1] != 6 ||
+            !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || a->ne[0] != 512 || !h100_verify_width(a->ne[1]) ||
             a->ne[2] != 1 || a->ne[3] != 1 || !ggml_are_same_shape(a, b) || ggml_cuda_tensors_overlap(a, b)) {
         return false;
     }
     const auto * act = a->src[1];
-    if (act->type != GGML_TYPE_F32 || act->ne[0] != 5120 || act->ne[1] != 6 ||
+    if (act->type != GGML_TYPE_F32 || act->ne[0] != 5120 || act->ne[1] != a->ne[1] ||
             act->ne[2] != 1 || act->ne[3] != 1 || !ggml_is_contiguous(act)) {
         return false;
     }
@@ -1806,7 +1807,7 @@ bool ggml_cuda_h100_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_
     constexpr int nu = 5120/QK_K;
     ggml_cuda_pool_alloc<int4> quant(ctx.pool(), nu*MMQ_FEW_Q8_1_INT4);
     quantize_mmq_few_q8_1_cuda(act->data, act->type, quant.get(), mmq_few_ds_layout(GGML_TYPE_Q8_0), false,
-        5120, 5120, 5120*6, 5120*6, 6, 1, 1, stream);
+        5120, 5120, 5120*a->ne[1], 5120*a->ne[1], a->ne[1], 1, 1, stream);
 
     const int bytes = mmq_few_nbytes_shared(GGML_TYPE_Q8_0, 1, 1, false);
     const auto kernel = mul_mat_q_few<GGML_TYPE_Q8_0, 1, 1, false, false, false, true>;
@@ -1815,14 +1816,14 @@ bool ggml_cuda_h100_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_
     const auto run = [&](void * out, void * out_b) {
         const h100_mmq_peer peer{ (const char *) b->src[0]->data, out_b };
         ggml_cuda_kernel_launch(kernel, params, (const char *) a->src[0]->data, quant.get(), nullptr, nullptr, out,
-            nu, 512, 6, (int64_t) a->src[0]->nb[1], 512, 1, int64_t(0), 0, 1, int64_t(0), 0, true, peer, GGML_TYPE_F32);
+            nu, 512, (int) a->ne[1], (int64_t) a->src[0]->nb[1], 512, 1, int64_t(0), 0, 1, int64_t(0), 0, true, peer, GGML_TYPE_F32);
     };
     if (mode == 2) {
         static std::atomic<int> checks{0};
         cudaStreamCaptureStatus capture;
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
         if (capture == cudaStreamCaptureStatusNone && checks++ < 320) {
-            constexpr size_t ne = 512*6;
+            const size_t ne = 512*a->ne[1];
             ggml_cuda_pool_alloc<float> tmp(ctx.pool(), ne*2);
             run(tmp.get(), tmp.get() + ne);
             for (auto * t : { a, b }) {

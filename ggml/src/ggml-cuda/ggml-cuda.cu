@@ -1461,7 +1461,11 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
     const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
-    if (type != GGML_TYPE_F32 || small) {
+    // Each vocabulary logit is nonzero on at most one rank.
+    // Sum full precision values so the join does not round the logits.
+    const char * op_id = ggml_internal_op_id(tensors[0]);
+    const bool draft_head = op_id && strcmp(op_id, "ggml_internal_dspark_join") == 0;
+    if (type != GGML_TYPE_F32 || small || draft_head) {
 #ifdef H100_SMALL_REDUCE
         if (comm_ctx->h100 && comm_ctx->h100->reduce(tensors, ne)) {
             return true;

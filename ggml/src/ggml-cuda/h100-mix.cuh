@@ -1,4 +1,5 @@
 #pragma once
+#include "h100-verify.cuh"
 #include "mma.cuh"
 
 #include <atomic>
@@ -6,10 +7,10 @@
 // The cuBLAS TF32 path for [24, 20480] x [6, 20480] on SM90 splits K
 // into 80 consecutive 256-element ranges. Compute two overlapping 16-row
 // tiles, discard the duplicate rows, and reduce in the same order.
-static __global__ void h100_mix_projection(const float * x, const float * y, float * tmp) {
+static __global__ void h100_mix_projection(const float * x, const float * y, float * tmp, int tokens) {
 #if defined(AMPERE_MMA_AVAILABLE) && __CUDA_ARCH__ >= 900
     using namespace ggml_cuda_mma;
-    constexpr int      DEPTH = 1, COUNT = 6, stride_x = 20480, stride_y = 20480, tokens = 6;
+    constexpr int      DEPTH = 1, COUNT = 6, stride_x = 20480, stride_y = 20480;
     const int          group = threadIdx.x / 4;
     const int          lane  = threadIdx.x % 4;
     const int          row   = 8 * blockIdx.x + group;
@@ -100,11 +101,11 @@ static bool ggml_cuda_h100_mix_projection(ggml_backend_cuda_context & ctx,
         return v && !getenv("NVIDIA_TF32_OVERRIDE") ? atoi(v) : 0;
     }();
     if (!mode || ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_HOPPER) < GGML_CUDA_CC_HOPPER ||
-        x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        x->ne[0] != 20480 || x->ne[1] != 24 || y->ne[0] != 20480 || y->ne[1] != 6 || dst->ne[0] != 24 ||
-        dst->ne[1] != 6 || !ggml_is_matrix(x) || !ggml_is_matrix(y) || !ggml_is_matrix(dst) || !ggml_is_contiguous(x) ||
-        !ggml_is_contiguous(y) || !ggml_is_contiguous(dst) || ((uintptr_t(x->data) | uintptr_t(y->data)) & 15) ||
-        ggml_get_src_scale(dst, 0) || ggml_get_src_scale(dst, 1) ||
+        x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || x->ne[0] != 20480 ||
+        x->ne[1] != 24 || y->ne[0] != 20480 || !h100_verify_width(y->ne[1]) || dst->ne[0] != 24 ||
+        dst->ne[1] != y->ne[1] || !ggml_is_matrix(x) || !ggml_is_matrix(y) || !ggml_is_matrix(dst) ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(y) || !ggml_is_contiguous(dst) ||
+        ((uintptr_t(x->data) | uintptr_t(y->data)) & 15) || ggml_get_src_scale(dst, 0) || ggml_get_src_scale(dst, 1) ||
         ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_HOPPER) {
         return false;
     }
@@ -119,18 +120,18 @@ static bool ggml_cuda_h100_mix_projection(ggml_backend_cuda_context & ctx,
     const auto *                a = (const float *) x->data;
     const auto *                b = (const float *) y->data;
     auto *                      d = (float *) dst->data;
-    h100_mix_projection<<<dim3(2, 80), 32, 0, stream>>>(a, b, tmp.get());
-    h100_mix_reduce<<<6, 32, 0, stream>>>(tmp.get(), d);
+    h100_mix_projection<<<dim3(2, 80), 32, 0, stream>>>(a, b, tmp.get(), y->ne[1]);
+    h100_mix_reduce<<<y->ne[1], 32, 0, stream>>>(tmp.get(), d);
     if (check) {
         const float alpha = 1.0f, beta = 0.0f;
         float       out[144], ref[144];
-        CUDA_CHECK(cudaMemcpyAsync(out, d, sizeof(out), cudaMemcpyDeviceToHost, stream));
-        CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, 24, 6, 20480, &alpha, a, 20480, b,
-                                 20480, &beta, d, 24));
-        CUDA_CHECK(cudaMemcpyAsync(ref, d, sizeof(ref), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(out, d, ggml_nbytes(dst), cudaMemcpyDeviceToHost, stream));
+        CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, 24, (int) y->ne[1], 20480, &alpha, a,
+                                 20480, b, 20480, &beta, d, 24));
+        CUDA_CHECK(cudaMemcpyAsync(ref, d, ggml_nbytes(dst), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        GGML_ASSERT(memcmp(out, ref, sizeof(out)) == 0);
-        GGML_LOG_INFO("H100 MIX identical: 144 values\n");
+        GGML_ASSERT(memcmp(out, ref, ggml_nbytes(dst)) == 0);
+        GGML_LOG_INFO("H100 MIX identical: %d values\n", int(24 * y->ne[1]));
     }
     return true;
 }

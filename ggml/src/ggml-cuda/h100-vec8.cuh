@@ -3,7 +3,7 @@
 // Six-token verification. Assign one warp the same two disjoint lane
 // accumulators as the two warps in mul_mat_vec_q, avoiding shared memory.
 // Do not reorder the two partial sums, even for the shorter projection.
-template <int k, int rows>
+template <int k, int rows, int cols = 6>
 static __global__ void h100_vec8(const block_q8_0 * __restrict__ x,
                                  const block_q8_1 * __restrict__ y,
                                  float * __restrict__ dst,
@@ -14,7 +14,7 @@ static __global__ void h100_vec8(const block_q8_0 * __restrict__ x,
     const int     lane = threadIdx.x;
     constexpr int nk   = k / 32;
     x += row * nk;
-    float acc[2][rows][6] = {};
+    float acc[2][rows][cols] = {};
 #pragma unroll
     for (int b = 0; b < (nk + 7) / 8; b++) {
         const int i = b * 8 + lane / 4;
@@ -39,7 +39,7 @@ static __global__ void h100_vec8(const block_q8_0 * __restrict__ x,
             }
         }
 #pragma unroll
-        for (int t = 0; t < 6; t++) {
+        for (int t = 0; t < cols; t++) {
             auto *      act = y + t * sy + i;
             const int * z   = (const int *) act->qs + iq;
             const float f   = __low2float(act->ds);
@@ -52,7 +52,7 @@ static __global__ void h100_vec8(const block_q8_0 * __restrict__ x,
         }
     }
 #pragma unroll
-    for (int t = 0; t < 6; t++) {
+    for (int t = 0; t < cols; t++) {
 #pragma unroll
         for (int r = 0; r < rows; r++) {
             const float sum   = acc[0][r][t] + acc[1][r][t];

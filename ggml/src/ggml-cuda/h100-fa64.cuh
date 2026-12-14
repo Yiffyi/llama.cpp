@@ -1,6 +1,7 @@
 #pragma once
 #include "fattn-common.cuh"
 #include "fattn.cuh"
+#include "h100-verify.cuh"
 #include "internal-ops.cuh"
 
 #include <atomic>
@@ -221,12 +222,13 @@ static int h100_try_fa(ggml_backend_cuda_context & ctx, ggml_cgraph * g, int i) 
     if (i + last >= g->n_nodes) {
         return 0;
     }
-    auto *       pack = t[0], *dst = t[last];
-    const char * name = ggml_internal_op_id(pack);
-    if (!name || strcmp(name, "ggml_internal_dsv41_pack") != 0 || pack->ne[3] != 6 || t[1]->op != GGML_OP_PERMUTE ||
-        t[2]->op != GGML_OP_PERMUTE || dst->op != GGML_OP_FLASH_ATTN_EXT || !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) ||
-        t[1]->src[0] != pack || t[2]->src[0] != pack || dst->src[1] != t[1] || dst->src[2] != t[2] || dst->src[5] ||
-        ggml_flash_attn_ext_bias_is_indexed(dst)) {
+    auto *        pack = t[0], *dst = t[last];
+    const int64_t tokens = pack->ne[3];
+    const char *  name   = ggml_internal_op_id(pack);
+    if (!name || strcmp(name, "ggml_internal_dsv41_pack") != 0 || !h100_verify_width(tokens) ||
+        t[1]->op != GGML_OP_PERMUTE || t[2]->op != GGML_OP_PERMUTE || dst->op != GGML_OP_FLASH_ATTN_EXT ||
+        !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) || t[1]->src[0] != pack || t[2]->src[0] != pack ||
+        dst->src[1] != t[1] || dst->src[2] != t[2] || dst->src[5] || ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return 0;
     }
     const auto *q = dst->src[0], *r = pack->src[0], *c = pack->src[1], *rows = pack->src[2], *mask = dst->src[3],
@@ -239,19 +241,19 @@ static int h100_try_fa(ggml_backend_cuda_context & ctx, ggml_cgraph * g, int i) 
         c->ne[0] < 512 || r->ne[1] != 1 || c->ne[1] != 1 || r->ne[3] != 1 || c->ne[3] != 1 || r->nb[0] != 2 ||
         c->nb[0] != 2 || ((uintptr_t(r->data) | uintptr_t(c->data) | r->nb[2] | c->nb[2]) & 15) || r->nb[2] > INT_MAX ||
         c->nb[2] > INT_MAX || r->ne[2] != rows->src[0]->ne[0] || c->ne[2] < rows->src[1]->ne[0] ||
-        rows->type != GGML_TYPE_I32 || rows->ne[0] != 768 || rows->ne[1] != 6 || !ggml_is_matrix(rows) ||
+        rows->type != GGML_TYPE_I32 || rows->ne[0] != 768 || rows->ne[1] != tokens || !ggml_is_matrix(rows) ||
         !ggml_is_contiguous(rows) || mask->type != GGML_TYPE_F16 || mask->ne[0] != 768 || mask->ne[1] != 1 ||
-        mask->ne[2] != 1 || mask->ne[3] != 6 || !ggml_is_contiguous(mask) || q->type != GGML_TYPE_F32 ||
-        q->ne[0] != 512 || q->ne[1] != 1 || q->ne[2] != 16 || q->ne[3] != 6 || q->nb[0] != 4 || q->nb[2] != 512 * 4 ||
-        q->nb[3] != 8192 * 4 || dst->type != GGML_TYPE_F32 || ggml_nelements(dst) != 512 * 16 * 6 ||
-        !ggml_is_contiguous(dst) ||
+        mask->ne[2] != 1 || mask->ne[3] != tokens || !ggml_is_contiguous(mask) || q->type != GGML_TYPE_F32 ||
+        q->ne[0] != 512 || q->ne[1] != 1 || q->ne[2] != 16 || q->ne[3] != tokens || q->nb[0] != 4 ||
+        q->nb[2] != 512 * 4 || q->nb[3] != 8192 * 4 || dst->type != GGML_TYPE_F32 ||
+        ggml_nelements(dst) != 512 * 16 * tokens || !ggml_is_contiguous(dst) ||
         (sinks && (sinks->type != GGML_TYPE_F32 || ggml_nelements(sinks) != 16 || !ggml_is_contiguous(sinks))) ||
         ggml_get_op_params_f32(dst, 1) != 0.f || ggml_get_op_params_f32(dst, 2) != 0.f) {
         return 0;
     }
     for (const auto * kv : { t[1], t[2] }) {
         if (kv->type != GGML_TYPE_F16 || kv->data != pack->data || kv->ne[0] != 512 || kv->ne[1] != 768 ||
-            kv->ne[2] != 1 || kv->ne[3] != 6 || kv->nb[0] != 2 || kv->nb[1] != 1024 || kv->nb[3] != 768 * 1024) {
+            kv->ne[2] != 1 || kv->ne[3] != tokens || kv->nb[0] != 2 || kv->nb[1] != 1024 || kv->nb[3] != 768 * 1024) {
             return 0;
         }
     }
@@ -290,7 +292,7 @@ static int h100_try_fa(ggml_backend_cuda_context & ctx, ggml_cgraph * g, int i) 
         }
     }
     constexpr int smem  = (64 + 8) * 260 * sizeof(half2) + 32 * sizeof(float2);
-    constexpr int tiles = 6 * 2 * 10;
+    const int     tiles = tokens * 2 * 10;
     CUDA_SET_SHARED_MEMORY_LIMIT(h100_fa_tile, smem);
     ggml_cuda_pool_alloc<float2> scratch(ctx.pool(), tiles * (2048 + 8));
     auto *                       sums     = scratch.get();
@@ -299,10 +301,11 @@ static int h100_try_fa(ggml_backend_cuda_context & ctx, ggml_cgraph * g, int i) 
         (const float2 *) q->data, (const char *) r->data, (const char *) c->data, r->ne[2], r->nb[2], c->nb[2],
         (const half *) mask->data, (const int *) rows->data, partials, sums, ggml_get_op_params_f32(dst, 0));
     if (sinks) {
-        h100_fa_finish<true><<<6 * 16, 512, 0, stream>>>((float *) dst->data, (const float *) partials, sums,
-                                                         (const float *) sinks->data);
+        h100_fa_finish<true><<<tokens * 16, 512, 0, stream>>>((float *) dst->data, (const float *) partials, sums,
+                                                              (const float *) sinks->data);
     } else {
-        h100_fa_finish<false><<<6 * 16, 512, 0, stream>>>((float *) dst->data, (const float *) partials, sums, nullptr);
+        h100_fa_finish<false>
+            <<<tokens * 16, 512, 0, stream>>>((float *) dst->data, (const float *) partials, sums, nullptr);
     }
     CUDA_CHECK(cudaGetLastError());
     if (!ref.empty()) {

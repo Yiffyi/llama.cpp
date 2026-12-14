@@ -1,4 +1,6 @@
 #pragma once
+#include "h100-verify.cuh"
+
 #include <atomic>
 
 // The two short attention projections have the same input. Run Q on a
@@ -64,10 +66,10 @@ struct h100_parallel_q {
                 return;
             }
         }
-        if (t[0]->ne[0] != 1280 || t[0]->ne[1] != 6 || t[0]->src[1] != t[6]->src[1] || t[3]->ne[0] != 8192 ||
-            t[6]->ne[0] != 512 || t[0]->src[0]->type != GGML_TYPE_Q8_0 || t[3]->src[0]->type != GGML_TYPE_Q8_0 ||
-            t[6]->src[0]->type != GGML_TYPE_Q8_0 || ggml_cuda_internal_async_open(ctx) ||
-            ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_HOPPER) {
+        if (t[0]->ne[0] != 1280 || !h100_verify_width(t[0]->ne[1]) || t[0]->src[1] != t[6]->src[1] ||
+            t[3]->ne[0] != 8192 || t[6]->ne[0] != 512 || t[0]->src[0]->type != GGML_TYPE_Q8_0 ||
+            t[3]->src[0]->type != GGML_TYPE_Q8_0 || t[6]->src[0]->type != GGML_TYPE_Q8_0 ||
+            ggml_cuda_internal_async_open(ctx) || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_HOPPER) {
             return;
         }
         if (t[1]->src[0] != t[0] || t[2]->src[0] != t[1] || t[3]->src[1] != t[2] || t[4]->src[0] != t[3] ||

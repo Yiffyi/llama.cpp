@@ -1,3 +1,4 @@
+#include "h100-verify.cuh"
 #include "mmvq.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
@@ -1279,12 +1280,21 @@ static void mul_mat_vec_q_moe_launch(
             const char * v = getenv("H100_DMOE");
             return v ? atoi(v) : 0;
         }();
+        static const bool group_gate = [] {
+            const char * v = getenv("H100_GROUP_GATE");
+            return v && atoi(v) == 1;
+        }();
+        static const bool tp_moe = [] {
+            const char * v = getenv("H100_TP_MOE");
+            return v && atoi(v) == 1;
+        }();
+        auto draft_k = [](int k) { return k == 2304 || (tp_moe && (k == 512 || k == 576 || k == 640)); };
         const bool dspark = nchannels_dst == 3 && ncols_dst == 5 &&
-                ((ncols_x == 5120 && nrows_x == 2304) || (nrows_x == 5120 && ncols_x == 2304));
+                ((ncols_x == 5120 && draft_k(nrows_x)) || (nrows_x == 5120 && draft_k(ncols_x)));
         const int fast_mode = dspark ? dmode : mode;
-        const bool up = ncols_x == 5120 && (nrows_x == 512 || nrows_x == 640 || dspark) && fusion.gate &&
+        const bool up = ncols_x == 5120 && (nrows_x == 512 || nrows_x == 640 || nrows_x == 576 || dspark) && fusion.gate &&
             fusion.glu_op == GGML_GLU_OP_SWIGLU_CLAMP && nchannels_y.z == 1;
-        const bool down = nrows_x == 5120 && (ncols_x == 512 || ncols_x == 640 || dspark) &&
+        const bool down = nrows_x == 5120 && (ncols_x == 512 || ncols_x == 640 || ncols_x == 576 || dspark) &&
             !has_fusion && nchannels_y.z == uint32_t(nchannels_dst);
         if (fast_mode && (up || down) && (nchannels_dst == 6 || dspark) && ncols_dst <= 8 && !fusion.shared_up &&
                 !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
@@ -1298,8 +1308,9 @@ static void mul_mat_vec_q_moe_launch(
             if (fast_mode == 2) {
                 CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
             }
-            static std::atomic<int> verified[2]{};
-            const bool check = fast_mode == 2 && capture == cudaStreamCaptureStatusNone && verified[dspark]++ < 640;
+            static std::atomic<int> verified[2][9]{};
+            const bool check = fast_mode == 2 && capture == cudaStreamCaptureStatusNone &&
+                               verified[dspark][ncols_dst]++ < 640;
             float * result = (float *) dst;
             if (check) {
                 CUDA_CHECK(cudaMalloc(&result, ne*sizeof(float)));
@@ -1308,9 +1319,30 @@ static void mul_mat_vec_q_moe_launch(
                 h100_mx_moe<1, 5120, true, 3><<<dim3(nrows_x, 3), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, (const block_mxfp4 *) fusion.gate, (const block_q8_1 *) vy, ids, result,
                     nrows_x, stride_channel_y, ids_stride, fusion.glu_limit);
+            } else if (dspark && ncols_x == 512) {
+                h100_mx_moe<2, 512, false, 3><<<dim3(nrows_x/2, 3), block_dims, 0, stream>>>(
+                    (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
+            } else if (dspark && ncols_x == 640) {
+                h100_mx_down640<3><<<dim3(320, 3*ncols_dst), dim3(32, 4), 0, stream>>>(
+                        (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, ids_stride, stride_channel_y);
+            } else if (dspark && ncols_x == 576) {
+                h100_mx_down576<3><<<dim3(320, 3*ncols_dst), dim3(32, 4), 0, stream>>>(
+                        (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, ids_stride, stride_channel_y);
             } else if (dspark) {
                 h100_mx_moe<2, 2304, false, 3><<<dim3(nrows_x/2, 3), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
+            } else if (up && group_gate && (ncols_dst == 3 || ncols_dst == 6)) {
+                const auto grouped = [&](auto size) {
+                    constexpr int n = decltype(size)::value;
+                    h100_mx_group_gate<n><<<dim3(nrows_x/4, 6*n), dim3(32, 4), 0, stream>>>(
+                        (const block_mxfp4 *) vx, (const block_mxfp4 *) fusion.gate, (const block_q8_1 *) vy, ids, result,
+                        nrows_x, stride_channel_y, ids_stride, fusion.glu_limit);
+                };
+                if (ncols_dst == 6) {
+                    grouped(std::integral_constant<int, 6>());
+                } else {
+                    grouped(std::integral_constant<int, 3>());
+                }
             } else if (up) {
                 h100_mx_moe<1, 5120, true><<<dim3(nrows_x, 6), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, (const block_mxfp4 *) fusion.gate, (const block_q8_1 *) vy, ids, result,
@@ -1318,8 +1350,11 @@ static void mul_mat_vec_q_moe_launch(
             } else if (ncols_x == 512) {
                 h100_mx_moe<2, 512, false><<<dim3(nrows_x/2, 6), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
+            } else if (ncols_x == 576) {
+                h100_mx_down576<6><<<dim3(320, 6*ncols_dst), dim3(32, 4), 0, stream>>>(
+                        (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, ids_stride, stride_channel_y);
             } else {
-                h100_mx_down640<<<dim3(320, 6*ncols_dst), dim3(32, 4), 0, stream>>>(
+                h100_mx_down640<6><<<dim3(320, 6*ncols_dst), dim3(32, 4), 0, stream>>>(
                         (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, ids_stride, stride_channel_y);
             }
             if (check) {
@@ -1391,30 +1426,38 @@ static void mul_mat_vec_q_switch_ncols_dst(
         }();
         const bool shape = (nrows_x == 8192 && ncols_x == 1280) ||
                            (nrows_x == 5120 && (ncols_x == 640 || ncols_x == 512));
-        if (mode && shape && !ids && type_dst == GGML_TYPE_F32 && ncols_dst == 6 &&
+        if (mode && shape && !ids && type_dst == GGML_TYPE_F32 && h100_verify_width(ncols_dst) &&
                 !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale &&
                 !fusion.gate_scale && !fusion.shared_up && nchannels_x == 1 && nchannels_y == 1 &&
                 nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1 && stride_row_x == ncols_x/32 &&
                 stride_col_y >= ncols_x/32 && stride_col_dst == nrows_x && !((uintptr_t(vx) | uintptr_t(vy)) & 3) &&
-                cc == GGML_CUDA_CC_HOPPER && calc_nwarps(type, 6, table_id) == 2) {
-            const auto fast = [&](float * result) {
-                const auto * x = (const block_q8_0 *) vx;
-                const auto * y = (const block_q8_1 *) vy;
-                if (ncols_x == 1280) {
-                    h100_vec8<1280, 2><<<nrows_x/8, dim3(32, 4), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
-                } else if (ncols_x == 640) {
-                    h100_vec8<640, 4><<<nrows_x/8, dim3(32, 2), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
-                } else {
-                    h100_vec8<512, 4><<<nrows_x/4, dim3(32, 1), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
-                }
+                cc == GGML_CUDA_CC_HOPPER && (calc_nwarps(type, ncols_dst, table_id) == 2 || (ncols_dst <= 4 && mode == 1 && h100_narrow_mmq()))) {
+            const auto run = [&](auto count) {
+                constexpr int n = decltype(count)::value;
+                const auto fast = [&](float * result) {
+                    const auto * x = (const block_q8_0 *) vx;
+                    const auto * y = (const block_q8_1 *) vy;
+                    if (ncols_x == 1280) {
+                        h100_vec8<1280, 2, n><<<nrows_x/8, dim3(32, 4), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
+                    } else if (ncols_x == 640) {
+                        h100_vec8<640, 4, n><<<nrows_x/8, dim3(32, 2), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
+                    } else {
+                        h100_vec8<512, 4, n><<<nrows_x/4, dim3(32, 1), 0, stream>>>(x, y, result, nrows_x, stride_col_y);
+                    }
+                };
+                const auto ref = [&](float * result) {
+                    mul_mat_vec_q<type, n, false, false, false><<<nrows_x/2, dim3(32, 2), 0, stream>>>(
+                        vx, vy, ids, fusion, result, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                        stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+                };
+                h100_q8_dispatch(mode, "H100VEC8", ncols_x, nrows_x, (float *) dst, stream, fast, ref, n);
             };
-            const auto ref = [&](float * result) {
-                mul_mat_vec_q<type, 6, false, false, false><<<nrows_x/2, dim3(32, 2), 0, stream>>>(
-                    vx, vy, ids, fusion, result, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                    stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
-            };
-            h100_q8_dispatch(mode, "H100VEC8", ncols_x, nrows_x, (float *) dst, stream, fast, ref);
+            if (ncols_dst == 2) run(std::integral_constant<int, 2>());
+            if (ncols_dst == 3) run(std::integral_constant<int, 3>());
+            if (ncols_dst == 4) run(std::integral_constant<int, 4>());
+            if (ncols_dst == 5) run(std::integral_constant<int, 5>());
+            if (ncols_dst == 6) run(std::integral_constant<int, 6>());
             return;
         }
     }

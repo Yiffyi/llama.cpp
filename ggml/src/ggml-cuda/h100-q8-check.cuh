@@ -7,14 +7,21 @@
 // launches. Keep the reference output during the check. In production the
 // specialized kernel writes directly to dst without allocation or a sync.
 template <typename Fast, typename Ref>
-static inline void
-h100_q8_dispatch(int mode, const char * label, int k, int m, float * dst, cudaStream_t stream, Fast fast, Ref ref) {
+static inline void h100_q8_dispatch(int          mode,
+                                    const char * label,
+                                    int          k,
+                                    int          m,
+                                    float *      dst,
+                                    cudaStream_t stream,
+                                    Fast         fast,
+                                    Ref          ref,
+                                    int          cols = 6) {
     if (mode == 2) {
         static std::atomic<int> checked{ 0 };
         cudaStreamCaptureStatus capture;
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
         if (capture == cudaStreamCaptureStatusNone && checked++ < 640) {
-            const int ne = 6 * m;
+            const int ne = cols * m;
             float *   result;
             CUDA_CHECK(cudaMalloc(&result, ne * sizeof(float)));
             fast(result);
