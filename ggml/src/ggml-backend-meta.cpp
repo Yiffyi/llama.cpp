@@ -136,6 +136,11 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
     };
+    static const bool enable_async = [] {
+        const char * v = getenv("H100_ASYNC_INPUT");
+        return v && atoi(v) == 1;
+    }();
+    props->caps.fast_async_host_input = enable_async && meta_dev_ctx->simple_devs.size() == 4;
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ggml_backend_dev_props tmp_props;
         ggml_backend_dev_get_props(simple_dev, &tmp_props);
@@ -144,6 +149,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         props->caps.buffer_from_host_ptr = props->caps.buffer_from_host_ptr && tmp_props.caps.buffer_from_host_ptr;
         props->caps.events               = props->caps.events               && tmp_props.caps.events;
         props->caps.mmap_support         = props->caps.mmap_support         && tmp_props.caps.mmap_support;
+        props->caps.fast_async_host_input = props->caps.fast_async_host_input && tmp_props.caps.fast_async_host_input;
     }
 }
 
@@ -2214,6 +2220,16 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
     delete backend_ctx;
     delete backend;
+}
+
+// Only unsegmented, mirrored activation buffers can use a single
+// non-blocking broadcast. Leave sharded inputs on the existing copy path.
+bool ggml_backend_meta_can_async_input(const ggml_tensor * tensor) {
+    if (!ggml_is_contiguous(tensor) || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return false;
+    }
+    const auto ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    return ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ss.n_segments == 1 && ss.nr[0] == 1;
 }
 
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
