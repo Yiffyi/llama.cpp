@@ -86,7 +86,9 @@ struct h100_parallel_q {
             if (j >= i + 13 && op->op != GGML_OP_CUSTOM) {
                 break;
             }
-            bool must_join = false;
+            // The compact gather can fuse with its FA consumer.
+            const char * id        = op->op == GGML_OP_CUSTOM ? ggml_internal_op_id(op) : nullptr;
+            bool         must_join = id && strcmp(id, "ggml_internal_dsv41_pack") == 0;
             for (int k = 0; k < 6; k++) {
                 if (k != 4 && conflicts(t[k], op)) {
                     must_join = true;

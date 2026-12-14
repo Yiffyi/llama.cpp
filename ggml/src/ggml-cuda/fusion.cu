@@ -1956,10 +1956,20 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "h100-markov.cuh"
+#if defined(FLASH_ATTN_AVAILABLE)
+#include "h100-fa64.cuh"
+#endif
 #endif
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cgraph->nodes[i]->op == GGML_OP_CUSTOM) {
+        if (const int skip = h100_try_fa(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+#endif
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
