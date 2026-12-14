@@ -426,6 +426,11 @@ struct ggml_backend_meta_simple_tensor_container {
     ggml_backend_meta_simple_tensor_container() {}
 };
 
+// The same thread builds and submits all splits of a meta graph.
+// Independent schedulers share weight and KV buffers, but their external
+// views must live as long as the corresponding graph allocation.
+static thread_local int meta_graph_slot = 0;
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -435,9 +440,18 @@ struct ggml_backend_meta_buffer_context {
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[2];
-    int stc_compute_index      = 0;
-    int stc_compute_index_next = 0;
+    ggml_backend_meta_simple_tensor_container stc_compute[6];
+    int index[3] = {0, 2, 4};
+    int next[3]  = {0, 2, 4};
+    int bank() const { return stc_static.simple_tensors.empty() ? 0 : meta_graph_slot; }
+    ggml_backend_meta_simple_tensor_container & compute(int i) {
+        auto & sc = stc_compute[i];
+        if (sc.ctxs.empty()) {
+            ggml_init_params params = {ggml_get_mem_size(stc_compute[0].ctxs[0].get()), nullptr, true};
+            sc = ggml_backend_meta_simple_tensor_container(params, bufs.size());
+        }
+        return sc;
+    }
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     // FIXME
@@ -466,7 +480,7 @@ struct ggml_backend_meta_buffer_context {
         if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
             return stc_static;
         }
-        return stc_compute[stc_compute_index];
+        return compute(index[bank()]);
     }
 };
 
@@ -1211,6 +1225,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_MAP_CUSTOM2:
             case GGML_OP_MAP_CUSTOM3:
             case GGML_OP_CUSTOM: {
+                const char * id = tensor->op == GGML_OP_CUSTOM ? ggml_internal_op_id(tensor) : nullptr;
+                if (id && strcmp(id, "ggml_internal_dspark_join") == 0) {
+                    GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].n_segments == 1);
+                    for (int i = 0; i < 4; ++i) {
+                        GGML_ASSERT(src_ss[0].ne[i] == 32320);
+                    }
+                    split_state = {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
+                    break;
+                }
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
             case GGML_OP_CROSS_ENTROPY_LOSS:
@@ -1444,6 +1467,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         t_ij->flags = tensor->flags;
         memcpy(t_ij->op_params, tensor->op_params, sizeof(tensor->op_params));
         ggml_set_name(t_ij, tensor->name);
+        const char * op_id = ggml_internal_op_id(tensor);
+        if (op_id && strcmp(op_id, "ggml_internal_dspark_join") == 0) {
+            t_ij->op_params[GGML_INTERNAL_OP_PARAMS] = j;
+        }
         t_ij->buffer = simple_buf;
         t_ij->view_src = tensor->view_src;
         t_ij->view_offs = tensor->view_offs;
@@ -1551,7 +1578,8 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+    const int b = buf_ctx->bank();
+    buf_ctx->index[b] = buf_ctx->next[b];
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }
 
@@ -2131,7 +2159,7 @@ static ggml_guid_t ggml_backend_meta_guid() {
     return &guid;
 }
 
-struct ggml_backend_meta_context {
+struct ggml_backend_meta_graph {
     struct cgraph_config {
         ggml_cgraph * cgraph_main = nullptr;
         int           offset      = 0; // Node offset vs. original graph
@@ -2149,9 +2177,7 @@ struct ggml_backend_meta_context {
             bufs.resize(n_reduce_steps);
         }
     };
-    std::string                 name;
     std::vector<backend_config> backend_configs;
-    ggml_backend_buffer_ptr     input_pack;
     ggml_context_ptr            ctx;
     std::vector<ggml_cgraph *>  cgraphs_aux;
     std::vector<ggml_tensor *>  nodes_aux;
@@ -2161,6 +2187,12 @@ struct ggml_backend_meta_context {
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+};
+
+struct ggml_backend_meta_context : ggml_backend_meta_graph {
+    std::string                 name;
+    ggml_backend_buffer_ptr     input_pack;
+    std::unique_ptr<ggml_backend_meta_graph> injected[2];
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
@@ -2210,6 +2242,22 @@ struct ggml_backend_meta_context {
         }
     }
 };
+
+void ggml_backend_meta_swap_inject(ggml_backend_t backend, int slot) {
+    GGML_ASSERT(backend && ggml_backend_is_meta(backend));
+    auto * ctx = (ggml_backend_meta_context *) backend->context;
+    GGML_ASSERT((slot == 1 || slot == 2) && (meta_graph_slot == 0 || meta_graph_slot == slot));
+    auto & state = ctx->injected[slot-1];
+    if (!state) {
+        state.reset(new ggml_backend_meta_graph());
+        state->n_reduce_steps = ctx->n_reduce_steps;
+        for (auto & bc : ctx->backend_configs) {
+            state->backend_configs.emplace_back(bc.backend, ctx->n_reduce_steps);
+        }
+    }
+    meta_graph_slot = meta_graph_slot ? 0 : slot;
+    std::swap(static_cast<ggml_backend_meta_graph &>(*ctx), *state);
+}
 
 static const char * ggml_backend_meta_get_name(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
@@ -2284,20 +2332,26 @@ static ggml_feature_writer get_feature_writer(ggml_backend_t backend) {
             ggml_backend_get_device(backend)), "ggml_backend_cuda_write_features");
 }
 
-ggml_backend_t ggml_backend_meta_feature_writer(ggml_backend_t backend) {
-    if (!backend || !ggml_backend_is_meta(backend) || ggml_backend_meta_n_backends(backend) != 4) {
+ggml_backend_t ggml_backend_meta_feature_writer(ggml_backend_t backend, size_t rank) {
+    if (rank >= 4 || !backend || !ggml_backend_is_meta(backend) || ggml_backend_meta_n_backends(backend) != 4) {
         return nullptr;
     }
-    auto local = ggml_backend_meta_simple_backend(backend, 3);
+    auto local = ggml_backend_meta_simple_backend(backend, rank);
     return get_feature_writer(local) ? local : nullptr;
 }
 
 void ggml_backend_meta_write_features(ggml_backend_t backend, ggml_backend_t writer, const ggml_tensor * src,
         ggml_tensor * dst, const int32_t * rows, size_t n, size_t offset, bool check) {
-    GGML_ASSERT(ggml_backend_meta_feature_writer(backend) == writer && ggml_backend_meta_can_async_input(src));
-    auto * mirror = ggml_backend_meta_buffer_simple_tensor(src, 3);
-    GGML_ASSERT(ggml_is_contiguous(mirror) && ggml_nbytes(mirror) == ggml_nbytes(src));
-    get_feature_writer(writer)(writer, mirror, dst, rows, n, offset);
+    GGML_ASSERT(ggml_backend_meta_can_async_input(src));
+    const bool tp = writer == backend;
+    GGML_ASSERT(tp ? ggml_backend_meta_can_async_input(dst) : ggml_backend_meta_feature_writer(backend) == writer);
+    for (int i = tp ? 0 : 3; i < 4; ++i) {
+        auto * local = ggml_backend_meta_simple_backend(backend, i);
+        auto * mirror = ggml_backend_meta_buffer_simple_tensor(src, i);
+        auto * target = tp ? ggml_backend_meta_buffer_simple_tensor(dst, i) : dst;
+        GGML_ASSERT(ggml_is_contiguous(mirror) && ggml_nbytes(mirror) == ggml_nbytes(src));
+        get_feature_writer(local)(local, mirror, target, rows, n, offset);
+    }
     if (check) {
         // Compare to the rank that the normal host extraction reads.
         const size_t width = ggml_nbytes(src)/n;
@@ -2310,8 +2364,11 @@ void ggml_backend_meta_write_features(ggml_backend_t backend, ggml_backend_t wri
                 continue;
             }
             ++kept;
-            ggml_backend_tensor_get(dst, out.data(), rows[j]*dst->nb[1] + offset, width);
-            GGML_ASSERT(memcmp(out.data(), ref.data() + width*j, width) == 0);
+            for (int i = tp ? 0 : 3; i < 4; ++i) {
+                auto * target = tp ? ggml_backend_meta_buffer_simple_tensor(dst, i) : dst;
+                ggml_backend_tensor_get(target, out.data(), rows[j]*dst->nb[1] + offset, width);
+                GGML_ASSERT(memcmp(out.data(), ref.data() + width*j, width) == 0);
+            }
         }
         GGML_LOG_INFO("H100BRIDGE identical: n=%zu kept=%zu values=%zu\n", n, kept, kept*width/sizeof(float));
     }
@@ -2466,8 +2523,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
-            buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
-            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
+            const int b = buf_ctx->bank();
+            buf_ctx->next[b] = buf_ctx->index[b] ^ 1;
+            auto & stc = buf_ctx->compute(buf_ctx->next[b]);
             for (ggml_context_ptr & ctx : stc.ctxs) {
                 ggml_reset(ctx.get());
             }

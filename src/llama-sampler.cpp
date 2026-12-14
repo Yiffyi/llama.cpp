@@ -1111,6 +1111,11 @@ static struct llama_sampler_i llama_sampler_greedy_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_greedy>,
 };
 
+bool llama_sampler_chain_is_greedy(llama_sampler * chain) {
+    return llama_sampler_chain_get(chain, -1) && llama_sampler_chain_n(chain) == 1 &&
+           llama_sampler_chain_get(chain, 0)->iface == &llama_sampler_greedy_i;
+}
+
 struct llama_sampler * llama_sampler_init_greedy() {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_greedy_i,

@@ -412,6 +412,11 @@ private:
     // Optional separate graph allocation for DSpark injection (no logits).
     ggml_backend_sched_ptr sched_inject;
     llm_graph_result * gf_inject_active = nullptr;
+    llm_graph_result_ptr gf_verify;
+
+    ggml_backend_sched_ptr sched_short;
+    llm_graph_result_ptr gf_short;
+    llm_graph_result * gf_short_active = nullptr;
 
     sched_params sched_params_cur;
 
@@ -477,6 +482,7 @@ private:
     uint32_t                layer_inp_window = 0;
     ggml_tensor *           layer_inp_dev = nullptr;
     ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
+    bool                    layer_inp_tp = false;
     ggml_backend_t          layer_inp_backend = nullptr;
 
     // ordering with the reader context (no host sync):
@@ -485,6 +491,13 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+    struct layer_inp_link {
+        ggml_backend_t writer = nullptr;
+        ggml_backend_event_ptr written;
+        ggml_backend_event_ptr read;
+    };
+    std::array<layer_inp_link, 4> layer_inp_links;
+    bool layer_inp_linked = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

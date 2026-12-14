@@ -7,6 +7,9 @@
 struct llama_vocab;
 struct llama_grammar;
 
+// True only for a chain containing the built-in greedy sampler alone.
+bool llama_sampler_chain_is_greedy(llama_sampler * chain);
+
 // sampler chain
 
 struct llama_sampler_chain {

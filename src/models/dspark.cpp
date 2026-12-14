@@ -835,6 +835,13 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
     cb(cur, "result_output", -1);
+    // The Markov head and the greedy chain consume the full vocabulary.
+    if (output == model.output && model.split_dspark_head(output)) {
+        ggml_tensor * args[] = {cur};
+        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, 129280, cur->ne[1], 1, 1, args, 1, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_dspark_join"));
+        ggml_set_name(cur, "dspark_join");
+    }
     res->t_logits = cur;
 
     if (model.dspark_markov_w1) {

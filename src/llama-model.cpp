@@ -741,11 +741,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_output_weight)) {
             // With CPU target sampling the logits are copied to the host,
             // so each rank can produce a contiguous quarter of the rows.
-            // The draft model keeps its own unsplit output projection.
+            // A four-rank draft has a separate opt-in join before sampling.
             static const bool shard_output = [] {
                 const char * v = getenv("H100_VOCAB");
                 return v && atoi(v) == 1;
             }();
+            if (ud->model->split_dspark_head(tensor)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            }
             if (shard_output && ud->model->arch == LLM_ARCH_DEEPSEEK41 && ud->n_devices == 4 &&
                     tensor->type == GGML_TYPE_Q8_0 && tensor->ne[0] == 5120 && tensor->ne[1] == 129280) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
@@ -1131,6 +1134,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
                  std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
                 tensor_name.find("_exps.weight") != std::string::npos) {
+                static const bool even = [] {
+                    const char * v = getenv("H100_EVEN");
+                    const char * t = getenv("H100_TP_DRAFT");
+                    return v && atoi(v) == 1 && t && atoi(t) == 1;
+                }();
+                if (even && blck_size == 32 && tc.tensor_axis_0->type == GGML_TYPE_MXFP4) {
+                    for (size_t d = 0; d < 4; ++d) {
+                        split_state.ne[d] = 576;
+                    }
+                    split_state.nr[is] = nr_s;
+                    continue;
+                }
                 const size_t l = tc.il % 20;
                 for (size_t rank = 0; rank < 4; ++rank) {
                     const bool extra = l == 19 ? (rank == 0 || rank == 3) : (rank < 3 && rank != l % 3);
@@ -2705,6 +2720,23 @@ size_t llama_model::size() const {
 
 size_t llama_model::n_tensors() const {
     return tensors_by_name.size();
+}
+
+bool llama_model::split_dspark_head(const ggml_tensor * head) const {
+    static const bool enabled = [] {
+        const char * v = std::getenv("H100_TP_HEAD");
+        const char * t = std::getenv("H100_TP_DRAFT");
+        return v && std::atoi(v) == 1 && t && std::atoi(t) == 1;
+    }();
+    if (!enabled || arch != LLM_ARCH_DFLASH || !hparams.dsv4_hc_single_pass ||
+            split_mode() != LLAMA_SPLIT_MODE_TENSOR || get_split_state_ud.n_devices != 4) {
+        return false;
+    }
+    const float * split = tensor_split();
+    // Both the join and its local sampling pass require four equal quarters.
+    return (!split || (split[0] == split[1] && split[1] == split[2] && split[2] == split[3])) &&
+           head && head->type == GGML_TYPE_Q8_0 && head->ne[0] == 5120 && head->ne[1] == 129280 &&
+           ggml_is_matrix(head);
 }
 
 size_t llama_model::n_devices() const {
