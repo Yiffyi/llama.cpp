@@ -25,7 +25,7 @@ static __device__ __forceinline__ float h100_dot_mx(const block_mxfp4 * block, c
 }
 
 // Keep lane ownership, DP4A products and reduction order of mul_mat_vec_q_moe.
-template <int rows, int k_size, bool gate>
+template <int rows, int k_size, bool gate, int experts = 6>
 static __global__ void h100_mx_moe(const block_mxfp4 * __restrict__ x,
                                    const block_mxfp4 * __restrict__ g,
                                    const block_q8_1 * __restrict__ y,
@@ -44,8 +44,8 @@ static __global__ void h100_mx_moe(const block_mxfp4 * __restrict__ x,
     const int     base        = (expert * m + row) * step;
     float         accum[rows] = {};
     float         vgate[rows] = {};
-    y += (gate ? t : t * 6 + chan) * y_step;
-    dst += (t * 6 + chan) * m + row;
+    y += (gate ? t : t * experts + chan) * y_step;
+    dst += (t * experts + chan) * m + row;
     if (expert < 0) {
         if (threadIdx.x < rows) {
             dst[threadIdx.x] = 0.0f;

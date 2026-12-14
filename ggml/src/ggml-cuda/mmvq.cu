@@ -1275,28 +1275,43 @@ static void mul_mat_vec_q_moe_launch(
             const char * v = getenv("H100_MMVQ");
             return v ? atoi(v) : 0;
         }();
-        const bool up = ncols_x == 5120 && (nrows_x == 512 || nrows_x == 640) && fusion.gate &&
+        static const int dmode = [] {
+            const char * v = getenv("H100_DMOE");
+            return v ? atoi(v) : 0;
+        }();
+        const bool dspark = nchannels_dst == 3 && ncols_dst == 5 &&
+                ((ncols_x == 5120 && nrows_x == 2304) || (nrows_x == 5120 && ncols_x == 2304));
+        const int fast_mode = dspark ? dmode : mode;
+        const bool up = ncols_x == 5120 && (nrows_x == 512 || nrows_x == 640 || dspark) && fusion.gate &&
             fusion.glu_op == GGML_GLU_OP_SWIGLU_CLAMP && nchannels_y.z == 1;
-        const bool down = nrows_x == 5120 && (ncols_x == 512 || ncols_x == 640) && !has_fusion && nchannels_y.z == 6;
-        if (mode && (up || down) && nchannels_dst == 6 && ncols_dst <= 8 && !fusion.shared_up &&
+        const bool down = nrows_x == 5120 && (ncols_x == 512 || ncols_x == 640 || dspark) &&
+            !has_fusion && nchannels_y.z == uint32_t(nchannels_dst);
+        if (fast_mode && (up || down) && (nchannels_dst == 6 || dspark) && ncols_dst <= 8 && !fusion.shared_up &&
                 !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
                 type_dst == GGML_TYPE_F32 && stride_row_x == ncols_x/32 &&
                 stride_channel_x == nrows_x*stride_row_x && stride_col_y == stride_channel_y*nchannels_y.z &&
-                stride_channel_dst == nrows_x && stride_col_dst == 6*nrows_x &&
+                stride_channel_dst == nrows_x && stride_col_dst == nchannels_dst*nrows_x &&
                 !((uintptr_t(vx) | uintptr_t(fusion.gate)) & 3) &&
                 ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
-            const int ne = ncols_dst*6*nrows_x;
+            const int ne = ncols_dst*nchannels_dst*nrows_x;
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-            if (mode == 2) {
+            if (fast_mode == 2) {
                 CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
             }
-            static std::atomic<int> checked {0};
-            const bool check = mode == 2 && capture == cudaStreamCaptureStatusNone && checked++ < 640;
+            static std::atomic<int> verified[2]{};
+            const bool check = fast_mode == 2 && capture == cudaStreamCaptureStatusNone && verified[dspark]++ < 640;
             float * result = (float *) dst;
             if (check) {
                 CUDA_CHECK(cudaMalloc(&result, ne*sizeof(float)));
             }
-            if (up) {
+            if (dspark && up) {
+                h100_mx_moe<1, 5120, true, 3><<<dim3(nrows_x, 3), block_dims, 0, stream>>>(
+                    (const block_mxfp4 *) vx, (const block_mxfp4 *) fusion.gate, (const block_q8_1 *) vy, ids, result,
+                    nrows_x, stride_channel_y, ids_stride, fusion.glu_limit);
+            } else if (dspark) {
+                h100_mx_moe<2, 2304, false, 3><<<dim3(nrows_x/2, 3), block_dims, 0, stream>>>(
+                    (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
+            } else if (up) {
                 h100_mx_moe<1, 5120, true><<<dim3(nrows_x, 6), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, (const block_mxfp4 *) fusion.gate, (const block_q8_1 *) vy, ids, result,
                     nrows_x, stride_channel_y, ids_stride, fusion.glu_limit);
