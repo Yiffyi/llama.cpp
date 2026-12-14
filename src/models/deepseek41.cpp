@@ -703,6 +703,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
         const int64_t n_stream = comp_all->ne[3];
 
+        static const bool dual_enabled = [] {
+            const char * v = getenv("H100_DUAL");
+            return v && atoi(v) == 1;
+        }();
+        const bool dual = n_stream == 2 && dual_enabled;
         static const bool identity_top_k = [] {
             const char * v = getenv("H100_IDENTITY_TOPK");
             return v && atoi(v) == 1;
@@ -746,9 +751,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 return v ? std::clamp(atoi(v), 0, 2048) : 0;
             }();
             int64_t parts = 1;
-            if (fused_idx && n_stream == 1 && budget_mi && n_tok >= 128) {
+            if (fused_idx && (n_stream == 1 || dual) && budget_mi && n_tok >= 128) {
                 const int64_t capacity = int64_t(budget_mi)*1024*1024/sizeof(float);
-                parts = std::clamp<int64_t>((n_tok*n_comp + capacity-1)/capacity, 1, std::min<int64_t>(16, n_tok/64));
+                parts = std::clamp<int64_t>((n_tok*n_comp*n_stream + capacity-1)/capacity, 1, std::min<int64_t>(16, n_tok/64));
             }
             const int64_t chunk = fused_idx ? (n_tok+parts-1)/parts :
                 std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
@@ -773,7 +778,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 ggml_tensor * wpart = iw;
                 ggml_tensor * mpart = ci.kq_mask;
                 if (parts > 1) {
-                    qpart = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, 1, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
+                    qpart = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
                     wpart = rows(iw);
                     mpart = rows(ci.kq_mask);
                 }
@@ -899,10 +904,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             return v ? atoi(v) : 0;
         }();
         const bool indexed = (row_mode == 1 || (row_mode == 2 && nt <= 32) || (row_mode == 3 && nt > 32)) &&
-            n_stream == 1 && sparse && cparams.flash_attn && !k_rot && n_embd_head == 512 && k_sel == 512 &&
+            (n_stream == 1 || dual) && sparse && cparams.flash_attn && !k_rot && n_embd_head == 512 && k_sel == 512 &&
             hparams.n_swa == 128 && n_comp >= 512 && n_raw >= 256 &&
             raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
-            raw_mask->ne[1] == nt && ci.kq_mask->ne[1] == nt &&
+            raw_mask->ne[1]*n_stream == nt && ci.kq_mask->ne[1]*n_stream == nt &&
+            raw_mask->ne[3] == n_stream && ci.kq_mask->ne[3] == n_stream && raw_k->ne[3] == n_stream &&
             raw_k->type == GGML_TYPE_F16 && comp_all->type == GGML_TYPE_F16;
 
         if (gather || indexed) {
@@ -920,31 +926,52 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 // One compact list per query shared across layers with the same
                 // source. The 128 window keys and 512 selected keys fit in 640
                 // columns. Pad to a multiple of the CUDA FA stride.
-                ggml_tensor *& rows = gather_k_of[{-1, topk_src}];
-                ggml_tensor *& mask = gather_mask_of[topk_src];
-                if (!rows) {
-                    ggml_tensor * row_args[] = { raw_mask, ci.kq_mask, sel };
-                    rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, 768, nt, 1, 1, row_args, 3,
-                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
-                    ggml_tensor * mask_args[] = { raw_mask, ci.kq_mask, rows };
-                    mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, 768, 1, 1, nt, mask_args, 3,
-                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
-                    cb(rows, "comp_attn_rows", il);
-                    cb(mask, "comp_attn_mask", il);
-                }
-                if (nt <= 32) {
-                    // Avoid scanning the entire compressed cache on every verification.
-                    ggml_tensor * cache_args[] = { raw_k, comp_all, rows };
-                    ggml_tensor * cache = ggml_custom_4d(ctx0, GGML_TYPE_F16, 512, 1, 768, nt, cache_args, 3,
-                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pack"));
-                    cb(cache, "comp_attn_gather", il);
-                    out = build_attn_mha(q, cache, cache, mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
-                } else {
-                    ggml_tensor * cache_args[] = { raw_k, comp_all };
-                    ggml_tensor * cache = ggml_custom_4d(ctx0, GGML_TYPE_F16, 512, 1, n_raw + n_comp, 1, cache_args, 2,
-                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pack"));
-                    cb(cache, "comp_attn_pack", il);
-                    out = build_attn_mha(q, cache, cache, mask, rows, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                // Keep row indices local to a single KV stream, including
+                // for an equal-length two-sequence batch or reserve graph.
+                const int64_t nq = nt / n_stream;
+                for (int32_t stream = 0; stream < n_stream; ++stream) {
+                    const auto slice = [&](ggml_tensor * t) -> ggml_tensor * {
+                        if (n_stream == 1) {
+                            return t;
+                        }
+                        return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], 1,
+                                t->nb[1], t->nb[2], t->nb[3], stream*t->nb[3]);
+                    };
+                    ggml_tensor * selection = n_stream == 1 ? sel :
+                        ggml_view_2d(ctx0, sel, k_sel, nq, sel->nb[1], stream*nq*sel->nb[1]);
+                    ggml_tensor * query = n_stream == 1 ? q :
+                        ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nq, q->nb[1], q->nb[2], stream*nq*q->nb[2]);
+                    ggml_tensor * result;
+                    // Real layer numbers are nonnegative. Use one negative
+                    // pair for each stream's row and mask tensors.
+                    const int32_t key = -1 - 2*stream;
+                    ggml_tensor *& rows = gather_k_of[{key, topk_src}];
+                    ggml_tensor *& mask = gather_k_of[{key - 1, topk_src}];
+                    if (!rows) {
+                        ggml_tensor * row_args[] = { slice(raw_mask), slice(ci.kq_mask), selection };
+                        rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, 768, nq, 1, 1, row_args, 3,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
+                        ggml_tensor * mask_args[] = { slice(raw_mask), slice(ci.kq_mask), rows };
+                        mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, 768, 1, 1, nq, mask_args, 3,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
+                        cb(rows, "comp_attn_rows", il);
+                        cb(mask, "comp_attn_mask", il);
+                    }
+                    if (nq <= 32) {
+                        // Avoid scanning the entire compressed cache on every verification.
+                        ggml_tensor * cache_args[] = { slice(raw_k), slice(comp_all), rows };
+                        ggml_tensor * cache = ggml_custom_4d(ctx0, GGML_TYPE_F16, 512, 1, 768, nq, cache_args, 3,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pack"));
+                        cb(cache, "comp_attn_gather", il);
+                        result = build_attn_mha(query, cache, cache, mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                    } else {
+                        ggml_tensor * cache_args[] = { slice(raw_k), slice(comp_all) };
+                        ggml_tensor * cache = ggml_custom_4d(ctx0, GGML_TYPE_F16, 512, 1, n_raw + n_comp, 1, cache_args, 2,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pack"));
+                        cb(cache, "comp_attn_pack", il);
+                        result = build_attn_mha(query, cache, cache, mask, rows, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                    }
+                    out = stream == 0 ? result : ggml_concat(ctx0, out, result, 1);
                 }
             } else {
                 static const bool fused_gather = [] {
