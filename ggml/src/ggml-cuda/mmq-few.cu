@@ -10,6 +10,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "h100-q8-check.cuh"
+#include "fusion.cuh"
 #endif
 
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
@@ -717,16 +718,21 @@ static __device__ __forceinline__ void mmq_few_write_back(
 
 #endif // defined(CP_ASYNC_AVAILABLE)
 
+struct h100_mmq_peer {
+    const char * x;
+    void * dst;
+};
+
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool half_stage = false>
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool half_stage = false, bool paired = false>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
-        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
-        const ggml_type type_dst) {
+        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant,
+        std::conditional_t<paired, h100_mmq_peer, const int *> pairs, const ggml_type type_dst) {
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -767,7 +773,14 @@ static __global__ void mul_mat_q_few(
         return i + (half_stage ? ((i & 1) ? 2*nwarps - 1 : 1) : iu_step);
     };
 
-    const int channel_dst = blockIdx.y;
+    if constexpr (paired) {
+        static_assert(!has_ids && !fp4 && type == GGML_TYPE_Q8_0);
+        if (blockIdx.y) {
+            x = pairs.x;
+            dst = pairs.dst;
+        }
+    }
+    const int channel_dst = paired ? 0 : blockIdx.y;
     const int sample_dst  = blockIdx.z;
     const int nchannels   = gridDim.y;
 
@@ -1758,6 +1771,76 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     const int x_alignment = mmq_few_unaligned(src0->type, nunits_stage) ? (ggml_type_size(src0->type) % 4 == 0 ? 4 : 2) : 16;
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// DeepSeek's shared expert has two 512x5120 Q8_0 projections with
+// identical inputs. Quantize once, then schedule both sets of rows in
+// the same grid. Leave the GLU, outputs and accumulation order intact.
+bool ggml_cuda_h100_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
+    static const int mode = [] {
+        const char * v = getenv("H100_PAIR");
+        return v ? atoi(v) : 0;
+    }();
+    if (!mode || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_HOPPER ||
+            !b || a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || a->src[1] != b->src[1] ||
+            !(b->flags & GGML_TENSOR_FLAG_COMPUTE) || a->ne[0] != 512 || a->ne[1] != 6 ||
+            a->ne[2] != 1 || a->ne[3] != 1 || !ggml_are_same_shape(a, b) || ggml_cuda_tensors_overlap(a, b)) {
+        return false;
+    }
+    const auto * act = a->src[1];
+    if (act->type != GGML_TYPE_F32 || act->ne[0] != 5120 || act->ne[1] != 6 ||
+            act->ne[2] != 1 || act->ne[3] != 1 || !ggml_is_contiguous(act)) {
+        return false;
+    }
+    for (auto * t : { a, b }) {
+        const auto * w = t->src[0];
+        if (w->type != GGML_TYPE_Q8_0 || t->type != GGML_TYPE_F32 || w->ne[0] != 5120 || w->ne[1] != 512 ||
+                w->ne[2] != 1 || w->ne[3] != 1 || ggml_get_src_scale(t, 0) || !mmq_few_is_constant(w) ||
+                !ggml_is_contiguous(t) || !ggml_is_contiguous(w) ||
+                !ggml_cuda_should_use_mmq_few(w, act, nullptr, t, GGML_CUDA_CC_HOPPER) ||
+                ggml_cuda_tensors_overlap(t, act) || ggml_cuda_tensors_overlap(a, w) || ggml_cuda_tensors_overlap(b, w)) {
+            return false;
+        }
+    }
+    const auto stream = ctx.stream();
+    constexpr int nu = 5120/QK_K;
+    ggml_cuda_pool_alloc<int4> quant(ctx.pool(), nu*MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(act->data, act->type, quant.get(), mmq_few_ds_layout(GGML_TYPE_Q8_0), false,
+        5120, 5120, 5120*6, 5120*6, 6, 1, 1, stream);
+
+    const int bytes = mmq_few_nbytes_shared(GGML_TYPE_Q8_0, 1, 1, false);
+    const auto kernel = mul_mat_q_few<GGML_TYPE_Q8_0, 1, 1, false, false, false, true>;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, bytes);
+    const ggml_cuda_kernel_launch_params params(dim3(512/MMQ_FEW_NROWS, 2), dim3(32, MMQ_FEW_NWARPS), bytes, stream);
+    const auto run = [&](void * out, void * out_b) {
+        const h100_mmq_peer peer{ (const char *) b->src[0]->data, out_b };
+        ggml_cuda_kernel_launch(kernel, params, (const char *) a->src[0]->data, quant.get(), nullptr, nullptr, out,
+            nu, 512, 6, (int64_t) a->src[0]->nb[1], 512, 1, int64_t(0), 0, 1, int64_t(0), 0, true, peer, GGML_TYPE_F32);
+    };
+    if (mode == 2) {
+        static std::atomic<int> checks{0};
+        cudaStreamCaptureStatus capture;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        if (capture == cudaStreamCaptureStatusNone && checks++ < 320) {
+            constexpr size_t ne = 512*6;
+            ggml_cuda_pool_alloc<float> tmp(ctx.pool(), ne*2);
+            run(tmp.get(), tmp.get() + ne);
+            for (auto * t : { a, b }) {
+                ggml_cuda_mul_mat_q_few(ctx, t->src[0], act, nullptr, t);
+                std::vector<float> ref(ne), test(ne);
+                CUDA_CHECK(cudaMemcpyAsync(ref.data(), t->data, ne*sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(test.data(), tmp.get() + (t == a ? 0 : ne), ne*sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                GGML_ASSERT(memcmp(ref.data(), test.data(), ne*sizeof(float)) == 0);
+            }
+            GGML_LOG_INFO("H100PAIR identical: values=%zu\n", ne*2);
+            return true;
+        }
+    }
+    run(a->data, b->data);
+    return true;
+}
+#endif
 
 #else // !defined(GGML_USE_MUSA)
 
