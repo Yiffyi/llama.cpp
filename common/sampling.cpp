@@ -17,6 +17,70 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER)
+#include <immintrin.h>
+
+static bool h100_simd_enabled() {
+    static const bool active = [] {
+        const char * v = getenv("H100_SIMD");
+        return v && atoi(v) && __builtin_cpu_supports("avx512f");
+    }();
+    return active;
+}
+
+// Only return a maximum if it is unique. Leave special values, ties, and
+// masked tokens to the normal candidate selection machinery.
+__attribute__((target("avx512f")))
+static llama_token h100_unique_max_simd(const float * logits, int n) {
+    const __m512 lo = _mm512_set1_ps(-INFINITY);
+    __m512 a = lo, b = lo, c = lo, d = lo;
+    for (int i = 0; i < n; i += 64) {
+        a = _mm512_max_ps(a, _mm512_loadu_ps(logits + i));
+        b = _mm512_max_ps(b, _mm512_loadu_ps(logits + i + 16));
+        c = _mm512_max_ps(c, _mm512_loadu_ps(logits + i + 32));
+        d = _mm512_max_ps(d, _mm512_loadu_ps(logits + i + 48));
+    }
+    const float hi = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(a, b), _mm512_max_ps(c, d)));
+    if (!std::isfinite(hi)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const __m512 best = _mm512_set1_ps(hi);
+    int at = LLAMA_TOKEN_NULL;
+    for (int i = 0; i < n; i += 16) {
+        // Unordered comparisons (NaN) also enter the fallback.
+        const unsigned m = _mm512_cmp_ps_mask(_mm512_loadu_ps(logits + i), best, _CMP_NLT_UQ);
+        if (m) {
+            if (at != LLAMA_TOKEN_NULL || (m & (m - 1)) != 0) {
+                return LLAMA_TOKEN_NULL;
+            }
+            at = i + __builtin_ctz(m);
+            if (logits[at] != hi) {
+                return LLAMA_TOKEN_NULL;
+            }
+        }
+    }
+    return at;
+}
+
+__attribute__((target("avx512f")))
+static bool h100_compact_simd(std::vector<llama_token_data> & out, const float * logits, int first, int n, float lo) {
+    const __m512 lower = _mm512_set1_ps(lo);
+    for (int i = first; i < n; i += 16) {
+        unsigned m = _mm512_cmp_ps_mask(_mm512_loadu_ps(logits + i), lower, _CMP_NLT_UQ);
+        while (m) {
+            const int j = i + __builtin_ctz(m);
+            if (!std::isfinite(logits[j])) {
+                return false;
+            }
+            out.push_back({j, logits[j], 0.0f});
+            m &= m - 1;
+        }
+    }
+    return true;
+}
+#define H100_SAMPLING_SIMD 1
+#endif
+
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
 template<typename T>
@@ -177,6 +241,14 @@ struct common_sampler {
             cur[i] = {i, logits[i], 0.0f};
         }
         int i = prefix;
+#if defined(H100_SAMPLING_SIMD)
+        if ((n % 16) == 0 && h100_simd_enabled()) {
+            if (!h100_compact_simd(cur, logits, prefix, n, lo)) {
+                return false;
+            }
+            i = n;
+        }
+#endif
         for (; i + 8 <= n; i += 8) {
             // A branch per group lets the compiler use SIMD for cold ranges.
             unsigned any = 0;
@@ -825,6 +897,11 @@ static llama_token h100_unique_max(const float * logits, int n) {
     if (!logits || n < 8 || n % 8 != 0) {
         return LLAMA_TOKEN_NULL;
     }
+#if defined(H100_SAMPLING_SIMD)
+    if ((n % 64) == 0 && h100_simd_enabled()) {
+        return h100_unique_max_simd(logits, n);
+    }
+#endif
     float best[8] = {};
     int seen_nan[8] = {};
     std::fill_n(best, 8, -INFINITY);
