@@ -554,6 +554,10 @@ static void group_norm_f32_cuda(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-rms.cuh"
+#endif
+
 #define RMS_NORM_LAUNCH(BLOCK_SIZE, VPT, VEC) \
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
@@ -584,6 +588,20 @@ static bool rms_norm_f32_dispatch(
     const float * mul = mul_t ? (const float *) mul_t->data : nullptr;
     const T_add * add = add_t ? (const T_add *) add_t->data : nullptr;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (!do_scale && !do_add && !do_multiply && std::is_void_v<T_convert> && std::is_same_v<T, float>) {
+        static const bool flat = [] {
+            const char * v = getenv("H100_RMS");
+            return v && atoi(v) == 1;
+        }();
+        if (flat && ncols == 20480 && stride_row == 20480 && nchannels == 1 && nsamples == 1 &&
+                blocks_num.x <= 4096 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
+            const ggml_cuda_kernel_launch_params params{ blocks_num, dim3(1024), 0, stream };
+            ggml_cuda_kernel_launch(h100_flat_norm, params, x, dst, eps);
+            return true;
+        }
+    }
+#endif
     // dst is written at row * ncols, i.e. always at a multiple of ncols, so only its base needs checking here
     bool vec = ncols % 4 == 0 && ncols > 0 && ((uintptr_t) dst % (4*sizeof(T))) == 0;
     vec = vec && ggml_cuda_is_aligned(x_t, 4*sizeof(T));
