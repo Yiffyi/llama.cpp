@@ -4488,9 +4488,14 @@ private:
                         const char * v = getenv("HUIHUI_INTERACTIVE_CACHE");
                         return v && atoi(v) == 1;
                     }();
-                    // For short follow-ups take the checkpoint at the cached prefix.
-                    const bool small_append = interactive_cache && slot.prompt.n_tokens() > 0 &&
-                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 64 &&
+                    // A cold prompt of at most 128 tokens is cheaper in one
+                    // launch. Short follow-ups checkpoint the prefix already in KV.
+                    static const bool compact_prompt = [] {
+                        const char * v = getenv("H100_SHORT_PROMPT");
+                        return v && atoi(v) == 1;
+                    }();
+                    const bool small_append = interactive_cache && (compact_prompt || slot.prompt.n_tokens() > 0) &&
+                        slot.task->n_tokens() - slot.prompt.n_tokens() <= (compact_prompt ? 128 : 64) &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd;
 
                     // add prompt tokens for processing in the current batch
