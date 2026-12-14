@@ -840,7 +840,18 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
                 ((n_stream == 1 && nt <= 32) || nt == n_stream);
 
-        if (gather) {
+        static const int row_mode = [] {
+            const char * v = getenv("H100_ATTN_ROWS");
+            return v ? atoi(v) : 0;
+        }();
+        const bool indexed = (row_mode == 1 || (row_mode == 2 && nt <= 32) || (row_mode == 3 && nt > 32)) &&
+            n_stream == 1 && sparse && cparams.flash_attn && !k_rot && n_embd_head == 512 && k_sel == 512 &&
+            hparams.n_swa == 128 && n_comp >= 512 && n_raw >= 256 &&
+            raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
+            raw_mask->ne[1] == nt && ci.kq_mask->ne[1] == nt &&
+            raw_k->type == GGML_TYPE_F16 && comp_all->type == GGML_TYPE_F16;
+
+        if (gather || indexed) {
             // ggml_top_k returns the rows in no fixed order and FA sums the keys in that order: sort them so the result is deterministic
             ggml_tensor *& sel = gather_sel_of[topk_src];
             if (!sel) {
@@ -851,71 +862,103 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 cb(sel, "comp_top_k_sorted", il);
             }
 
-            static const bool fused_gather = [] {
-                const char * v = getenv("H100_GATHER_KV");
-                return v && atoi(v) == 1;
-            }();
-            ggml_tensor * k_all;
-            if (fused_gather && n_stream == 1 && !k_rot && raw_k->type == GGML_TYPE_F16 && comp_all->type == GGML_TYPE_F16) {
-                // Copy the window and gather selected cache rows directly in FA layout.
-                // Top-k order, raw window padding, masks and storage precision are unchanged.
-                ggml_tensor * args[] = { raw_k, comp_all, sel };
-                k_all = ggml_custom_4d(ctx0, GGML_TYPE_F16, n_embd_head, 1, n_raw + k_sel, nt, args, 3,
-                        nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_gather"));
-                cb(k_all, "comp_k_select_window", il);
+            if (indexed) {
+                // One compact list per query shared across layers with the same
+                // source. The 128 window keys and 512 selected keys fit in 640
+                // columns. Pad to a multiple of the CUDA FA stride.
+                ggml_tensor *& rows = gather_k_of[{-1, topk_src}];
+                ggml_tensor *& mask = gather_mask_of[topk_src];
+                if (!rows) {
+                    ggml_tensor * row_args[] = { raw_mask, ci.kq_mask, sel };
+                    rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, 768, nt, 1, 1, row_args, 3,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
+                    ggml_tensor * mask_args[] = { raw_mask, ci.kq_mask, rows };
+                    mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, 768, 1, 1, nt, mask_args, 3,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
+                    cb(rows, "comp_attn_rows", il);
+                    cb(mask, "comp_attn_mask", il);
+                }
+                if (nt <= 32) {
+                    // Avoid scanning the entire compressed cache on every verification.
+                    ggml_tensor * cache_args[] = { raw_k, comp_all, rows };
+                    ggml_tensor * cache = ggml_custom_4d(ctx0, GGML_TYPE_F16, 512, 1, 768, nt, cache_args, 3,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pack"));
+                    cb(cache, "comp_attn_gather", il);
+                    out = build_attn_mha(q, cache, cache, mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                } else {
+                    ggml_tensor * cache_args[] = { raw_k, comp_all };
+                    ggml_tensor * cache = ggml_custom_4d(ctx0, GGML_TYPE_F16, 512, 1, n_raw + n_comp, 1, cache_args, 2,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pack"));
+                    cb(cache, "comp_attn_pack", il);
+                    out = build_attn_mha(q, cache, cache, mask, rows, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                }
             } else {
-                // built once per (storage, top-k) pair
-                ggml_tensor *& comp_k = gather_k_of[{rd, topk_src}];
-                if (!comp_k) {
-                    if (n_stream == 1) {
-                        ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
-                        comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
-                    } else {
-                        ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, n_stream, comp_all->nb[2], comp_all->nb[3], 0);
-                        comp_k = ggml_get_rows(ctx0, src_rows, sel);
-                    }
-                    comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
-                    if (k_rot) {
-                        // quantized K cache: the window is stored rotated, the compressed rows are not
-                        comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
-                    }
-                    if (comp_k->type != raw_k->type) {
-                        comp_k = ggml_cast(ctx0, comp_k, raw_k->type); // exact: rows are raw_k->type values
-                    }
-                    cb(comp_k, "comp_k_sel", il);
-                }
-
-                if (n_stream == 1 && nt > 1) {
-                    if (ggml_is_quantized(raw_k->type)) {
-                        // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
-                        ggml_tensor * rep = nullptr;
-                        ggml_tensor * pw  = raw_k;
-                        for (int64_t n = nt; n > 0; n >>= 1) {
-                            if (n & 1) {
-                                rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
-                            }
-                            if (n > 1) {
-                                pw = ggml_concat(ctx0, pw, pw, 3);
-                            }
+                static const bool fused_gather = [] {
+                    const char * v = getenv("H100_GATHER_KV");
+                    return v && atoi(v) == 1;
+                }();
+                ggml_tensor * k_all;
+                if (fused_gather && n_stream == 1 && !k_rot && raw_k->type == GGML_TYPE_F16 && comp_all->type == GGML_TYPE_F16) {
+                    // Copy the window and gather selected cache rows directly in FA layout.
+                    // Top-k order, raw window padding, masks and storage precision are unchanged.
+                    ggml_tensor * args[] = { raw_k, comp_all, sel };
+                    k_all = ggml_custom_4d(ctx0, GGML_TYPE_F16, n_embd_head, 1, n_raw + k_sel, nt, args, 3,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_gather"));
+                    cb(k_all, "comp_k_select_window", il);
+                } else {
+                    // built once per (storage, top-k) pair
+                    ggml_tensor *& comp_k = gather_k_of[{rd, topk_src}];
+                    if (!comp_k) {
+                        if (n_stream == 1) {
+                            ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
+                            comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
+                        } else {
+                            ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, n_stream, comp_all->nb[2], comp_all->nb[3], 0);
+                            comp_k = ggml_get_rows(ctx0, src_rows, sel);
                         }
-                        raw_k = rep;
-                    } else {
-                        raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
+                        comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
+                        if (k_rot) {
+                            // quantized K cache: the window is stored rotated, the compressed rows are not
+                            comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
+                        }
+                        if (comp_k->type != raw_k->type) {
+                            comp_k = ggml_cast(ctx0, comp_k, raw_k->type); // exact: rows are raw_k->type values
+                        }
+                        cb(comp_k, "comp_k_sel", il);
                     }
+
+                    if (n_stream == 1 && nt > 1) {
+                        if (ggml_is_quantized(raw_k->type)) {
+                            // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
+                            ggml_tensor * rep = nullptr;
+                            ggml_tensor * pw  = raw_k;
+                            for (int64_t n = nt; n > 0; n >>= 1) {
+                                if (n & 1) {
+                                    rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
+                                }
+                                if (n > 1) {
+                                    pw = ggml_concat(ctx0, pw, pw, 3);
+                                }
+                            }
+                            raw_k = rep;
+                        } else {
+                            raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
+                        }
+                    }
+                    k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
                 }
-                k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
-            }
 
-            // window mask, then the comp mask at the selected rows (-inf where top-k picked an invisible row); one per top-k source
-            ggml_tensor *& kq_mask = gather_mask_of[topk_src];
-            if (!kq_mask) {
-                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ci.kq_mask, 1, n_comp, nt), sel);
-                sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);
-                kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt), sel_mask, 0);
-                cb(kq_mask, "comp_kq_mask_sel", il);
-            }
+                // window mask, then the comp mask at the selected rows (-inf where top-k picked an invisible row); one per top-k source
+                ggml_tensor *& kq_mask = gather_mask_of[topk_src];
+                if (!kq_mask) {
+                    ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ci.kq_mask, 1, n_comp, nt), sel);
+                    sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);
+                    kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt), sel_mask, 0);
+                    cb(kq_mask, "comp_kq_mask_sel", il);
+                }
 
-            out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+            }
         } else {
             // dense attention over [window | all compressed rows], selection applied as a mask
             ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,

@@ -750,7 +750,15 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-rows.cuh"
+#endif
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    { "ggml_internal_dsv41_rows", h100_rows_supported, h100_rows_forward },
+    { "ggml_internal_dsv41_pack", h100_pack_supported, h100_pack_forward },
+#endif
     { "ggml_internal_dsv41_gather", ggml_cuda_dsv41_gather_supported,          ggml_cuda_dsv41_gather          },
     { "ggml_internal_dsv41_pin8",   ggml_cuda_dsv41_pin8_supported,            ggml_cuda_dsv41_pin8            },
     { "ggml_internal_dsv41_mask",   ggml_cuda_dsv41_mask_supported,            ggml_cuda_dsv41_mask            },
