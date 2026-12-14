@@ -3,6 +3,7 @@
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "h100-indexer.cuh"
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -549,6 +550,31 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+    static const bool h100_idx = [] {
+        const char * v = getenv("H100_INDEXER");
+        return v && atoi(v) == 1;
+    }();
+    if (h100_idx && cc == GGML_CUDA_CC_HOPPER && n_embd == 128 && n_head == 32 &&
+            n_stream == 1 && k->type == GGML_TYPE_F16 && k->ne[3] == 1 && w->ne[3] == 1 && nem3 == 1 &&
+            n_kv % 128 == 0 && n_batch <= 65535 && n_kv * int64_t(n_batch) <= INT32_MAX &&
+            nbk2 % 16 == 0 && nbk2*n_kv <= INT32_MAX && ((uintptr_t) k_d % 16) == 0 &&
+            nbm1*n_batch <= INT32_MAX && nbw1*n_batch <= INT32_MAX &&
+            ggml_is_contiguous(q) && ggml_is_contiguous(dst)) {
+        const dim3 grid(n_kv/128, (n_batch+1)/2);
+        const dim3 block(32, 8);
+        if (n_batch > 32) {
+            // Convert once instead of converting each query again for every tile.
+            ggml_cuda_pool_alloc<half> hq(ctx.pool(), ggml_nelements(q));
+            ggml_get_to_fp16_cuda(GGML_TYPE_F32)(q_d, hq.get(), ggml_nelements(q), ctx.stream());
+            h100_indexer<true><<<grid, block, 0, ctx.stream()>>>(hq.get(), k_d, w_d, m_d, dst_d,
+                    n_batch, n_kv, nbk2, 32*128, nbw1/sizeof(float), nbm1/sizeof(half));
+        } else {
+            h100_indexer<false><<<grid, block, 0, ctx.stream()>>>(q_d, k_d, w_d, m_d, dst_d,
+                    n_batch, n_kv, nbk2, 32*128, nbw1/sizeof(float), nbm1/sizeof(half));
+        }
+        return;
+    }
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
