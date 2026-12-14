@@ -1238,71 +1238,7 @@ static void mul_mat_vec_q_switch_fusion(
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// In an MXFP4 block the scale precedes 16 bytes of nibbles. Use three
-// aligned words per half-block. The starting word is the one containing
-// the byte *before* the data, so that an aligned final 8-byte group never
-// reads beyond its row. Rows start and end on 4-byte boundaries.
-static __device__ __forceinline__ float h100_dot_mx(const block_mxfp4 * block, const block_q8_1 * y, int p) {
-    const uintptr_t off = (uintptr_t) block + 8*p;
-    const uint32_t * w = (const uint32_t *) (off & ~uintptr_t(3));
-    const int shift = 8*((off & 3) + 1);
-    const int2 a = get_int_from_table_16(__funnelshift_rc(w[0], w[1], shift), kvalues_mxfp4);
-    const int2 b = get_int_from_table_16(__funnelshift_rc(w[1], w[2], shift), kvalues_mxfp4);
-    const int * q = ((const int *) y->qs) + 2*p;
-    const float d = ggml_cuda_e8m0_to_fp32(block->e)*0.5f*__low2float(y->ds);
-    int v = ggml_cuda_dp4a(a.x, q[0], 0);
-    v = ggml_cuda_dp4a(a.y, q[4], v);
-    v = ggml_cuda_dp4a(b.x, q[1], v);
-    v = ggml_cuda_dp4a(b.y, q[5], v);
-    return d*v;
-}
-
-// Keep lane ownership, DP4A products and reduction order of mul_mat_vec_q_moe.
-template <int rows, int k_size, bool gate>
-static __global__ void h100_mx_moe(
-        const block_mxfp4 * __restrict__ x, const block_mxfp4 * __restrict__ g,
-        const block_q8_1 * __restrict__ y, const int * __restrict__ ids, float * __restrict__ dst,
-        int m, int y_step, int id_stride, float limit) {
-    const int t = threadIdx.y;
-    const int chan = blockIdx.y;
-    const int expert = ids[t*id_stride + chan];
-    const int row = rows*blockIdx.x;
-    const int p = threadIdx.x & 1;
-    constexpr int step = k_size/32;
-    const int base = (expert*m + row)*step;
-    float accum[rows] = {};
-    float vgate[rows] = {};
-    y += (gate ? t : t*6 + chan)*y_step;
-    dst += (t*6 + chan)*m + row;
-    if (expert < 0) {
-        if (threadIdx.x < rows) {
-            dst[threadIdx.x] = 0.0f;
-        }
-        return;
-    }
-#pragma unroll 2
-    for (int k = threadIdx.x/2; k < step; k += 16) {
-#pragma unroll
-        for (int j = 0; j < rows; ++j) {
-            const int b = base + j*step + k;
-            accum[j] += h100_dot_mx(x + b, y + k, p);
-            if constexpr (gate) {
-                vgate[j] += h100_dot_mx(g + b, y + k, p);
-            }
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < rows; ++j) {
-        float sum = j == 0 ? warp_reduce_sum<32, true>(accum[j]) : warp_reduce_sum<32>(accum[j]);
-        if constexpr (gate) {
-            const float gv = j == 0 ? warp_reduce_sum<32, true>(vgate[j]) : warp_reduce_sum<32>(vgate[j]);
-            sum = ggml_cuda_op_swiglu_clamp_single(gv, sum, limit);
-        }
-        if (threadIdx.x == j) {
-            dst[j] = sum;
-        }
-    }
-}
+#include "h100-moe.cuh"
 #endif
 
 template <ggml_type type>
@@ -1366,11 +1302,8 @@ static void mul_mat_vec_q_moe_launch(
                 h100_mx_moe<2, 512, false><<<dim3(nrows_x/2, 6), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
             } else {
-                const ggml_cuda_kernel_launch_params down_params(dim3(nrows_x/4, 6), block_dims, 0, stream);
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, 4, false, GGML_TYPE_F32>, down_params,
-                    vx, vy, ids, fusion, result, ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride);
+                h100_mx_down640<<<dim3(320, 6*ncols_dst), dim3(32, 4), 0, stream>>>(
+                        (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, ids_stride, stride_channel_y);
             }
             if (check) {
                 if (up) {
