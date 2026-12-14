@@ -1,5 +1,19 @@
 #pragma once
 
+// The whole table fits a single top-k. Generate ascending row IDs on
+// each rank, without a floating point range or a host-side cast.
+static __global__ void h100_dsv41_all(int32_t * out) {
+    out[blockIdx.x * 512 + threadIdx.x] = threadIdx.x;
+}
+
+static bool h100_all_supported(const ggml_tensor * op) {
+    return op->type == GGML_TYPE_I32 && op->ne[0] == 512 && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op);
+}
+
+static void h100_all_forward(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+    h100_dsv41_all<<<op->ne[1], 512, 0, ctx.stream()>>>((int32_t *) op->data);
+}
+
 // One block per query; compact the raw window and the already sorted top-k
 // list in key order. The last padding lane carries the valid length, which
 // is also a valid row index. It is always masked before attention.

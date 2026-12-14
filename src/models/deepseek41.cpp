@@ -703,8 +703,23 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
         const int64_t n_stream = comp_all->ne[3];
 
-        ggml_tensor * top_k = topk_of[hparams.dsv41_topk_src[il]];
-        if (hparams.dsv41_topk_src[il] == il) {
+        static const bool identity_top_k = [] {
+            const char * v = getenv("H100_IDENTITY_TOPK");
+            return v && atoi(v) == 1;
+        }();
+        // All compressed keys fit. Filtering on the causal mask alone is
+        // sufficient, and the sorted selection is identical across sources.
+        const bool all_keys = identity_top_k && n_comp == 512 && hparams.indexer_top_k == n_comp &&
+                sparse && cparams.flash_attn && n_stream == 1 && !cand_pin && ci.kq_mask->type == GGML_TYPE_F16;
+        const int32_t topk_src = all_keys ? -int32_t(ratio) : hparams.dsv41_topk_src[il];
+        ggml_tensor * top_k = all_keys ? gather_sel_of[topk_src] : topk_of[topk_src];
+        if (all_keys && !top_k) {
+            ggml_tensor * args[] = { ci.kq_mask };
+            top_k = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_comp, nt, 1, 1, args, 1,
+                    nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_all"));
+            gather_sel_of[topk_src] = top_k;
+            cb(top_k, "comp_all_ids", il);
+        } else if (!all_keys && topk_src == il) {
             ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
             // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
@@ -722,10 +737,20 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
             iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt/n_stream), iw->nb[1]*(nt/n_stream), 0);
 
-            // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
+            // Bound scratch scores, including the fused path on long DSV4.1 prompts.
+            // Use balanced chunks to avoid a final one-query sort with different tie rules.
             const int64_t n_tok = nt/n_stream;
             GGML_ASSERT(ci.kq_mask->ne[1] == n_tok);
-            const int64_t chunk = fused_idx ? n_tok :
+            static const int budget_mi = [] {
+                const char * v = getenv("H100_SCORE_MIB");
+                return v ? std::clamp(atoi(v), 0, 2048) : 0;
+            }();
+            int64_t parts = 1;
+            if (fused_idx && n_stream == 1 && budget_mi && n_tok >= 128) {
+                const int64_t capacity = int64_t(budget_mi)*1024*1024/sizeof(float);
+                parts = std::clamp<int64_t>((n_tok*n_comp + capacity-1)/capacity, 1, std::min<int64_t>(16, n_tok/64));
+            }
+            const int64_t chunk = fused_idx ? (n_tok+parts-1)/parts :
                 std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
 
             const int32_t cand_src = hparams.dsv41_cand_src;
@@ -744,6 +769,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const auto rows = [&](ggml_tensor * t) {
                     return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
                 };
+                ggml_tensor * qpart = iq;
+                ggml_tensor * wpart = iw;
+                ggml_tensor * mpart = ci.kq_mask;
+                if (parts > 1) {
+                    qpart = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, 1, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
+                    wpart = rows(iw);
+                    mpart = rows(ci.kq_mask);
+                }
                 ggml_tensor * score = nullptr;
                 static const bool h100_candidates = [] {
                     const char * v = getenv("H100_CANDIDATES");
@@ -756,11 +789,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 if (selected) {
                     // Score only the candidate blocks already chosen by the model.
                     // Retain the original score layout and top-k implementation.
-                    ggml_tensor * args[] = { iq, ik, iw, ci.kq_mask, ggml_cont(ctx0, cand_sel) };
+                    ggml_tensor * selection = parts > 1 ? rows(cand_sel) : cand_sel;
+                    ggml_tensor * args[] = { qpart, ik, wpart, mpart, ggml_cont(ctx0, selection) };
                     score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_comp, nc, 1, 1, args, 5,
                             nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_candidates"));
                 } else if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
+                    score = ggml_lightning_indexer(ctx0, qpart, ik, wpart, mpart);
                 } else {
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
@@ -809,6 +843,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 }
 
                 parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                if (parts > 1) {
+                    // Consume both uses now, so all chunks can reuse the same score buffer.
+                    if (pick_blk) {
+                        ggml_build_forward_expand(gf, parts_sel.back());
+                    }
+                    ggml_build_forward_expand(gf, parts_top_k.back());
+                }
             }
 
             const auto join = [&](std::vector<ggml_tensor *> v) {
@@ -846,7 +887,6 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_tensor * raw_k    = inp_attn->mctx->get_k(ctx0, il);
         ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
 
-        const int32_t topk_src = hparams.dsv41_topk_src[il];
         const int64_t k_sel    = top_k->ne[0];
         const int64_t n_raw    = raw_k->ne[2];
 
