@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -1910,9 +1911,82 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// A causal sliding window selects a small interval in each run of consecutive
+// cache positions. Resolve sequence membership once per cell instead of once
+// for every query, even when the ring wrapped or the mask uses a row map.
+template<typename T>
+static bool h100_swa_mask(const args_set_input_attn_mask & args, T * data) {
+    const auto & u = *args.ubatch;
+    if (args.swa_type != LLAMA_SWA_TYPE_STANDARD || args.n_swa == 0 || args.n_swa > 256 ||
+        args.n_tps < 128 || args.block_uniform || u.is_pos_2d() || args.hparams.use_alibi) {
+        return false;
+    }
+
+    struct run {
+        int64_t begin, end, base;
+    };
+    std::vector<run> runs;
+    const int64_t stride = args.n_kv;
+    for (int64_t s = 0; s < args.n_stream; ++s) {
+        const int64_t first = s*args.n_tps;
+        const llama_seq_id seq = u.seq_id[first][0];
+        for (int64_t i = first + 1; i < first + args.n_tps; ++i) {
+            if (u.seq_id[i][0] != seq) {
+                return false;
+            }
+        }
+
+        runs.clear();
+        const auto & cells = args.v_cells.at(args.seq_to_stream[seq]);
+        for (int64_t c = 0; c < stride; ++c) {
+            const int32_t cell = args.rows ? args.rows[s*stride + c] : (int32_t) c;
+            if (cell < 0 || cells.is_empty(cell) || !cells.seq_has(cell, seq)) {
+                continue;
+            }
+            const int64_t base = cells.pos_get(cell) - c;
+            if (runs.empty() || runs.back().end != c || runs.back().base != base) {
+                if (runs.size() == 32) {
+                    return false;
+                }
+                runs.push_back({ c, c + 1, base });
+            } else {
+                runs.back().end++;
+            }
+        }
+
+        for (int64_t i = first; i < first + args.n_tps; ++i) {
+            T * row = data + i*stride;
+            std::fill_n(row, stride, llama_cast<T>(-INFINITY));
+            for (const auto & r : runs) {
+                const int64_t stop  = u.pos[i] - r.base + 1;
+                const int64_t left  = std::max(r.begin, stop - args.n_swa);
+                const int64_t right = std::min(r.end, stop);
+                if (left < right) {
+                    std::fill(row + left, row + right, llama_cast<T>(0.0f));
+                }
+            }
+        }
+    }
+    return true;
+}
+
 template<typename T>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, bool causal_attn) {
     if (causal_attn) {
+        static const int mode = [] {
+            const char * v = getenv("H100_SWA_MASK");
+            return v ? atoi(v) : 0;
+        }();
+        if (mode && h100_swa_mask(args, data)) {
+            if (mode == 2) {
+                const size_t count = args.n_stream*args.n_kv*args.n_tps;
+                std::vector<T> ref(count);
+                set_input_attn_mask_impl<T, true>(args, ref.data());
+                GGML_ASSERT(memcmp(ref.data(), data, count*sizeof(T)) == 0);
+                LLAMA_LOG_INFO("H100SWA identical: values=%zu\n", count);
+            }
+            return;
+        }
         set_input_attn_mask_impl<T, true> (args, data);
     } else {
         set_input_attn_mask_impl<T, false>(args, data);
