@@ -2150,6 +2150,7 @@ struct ggml_backend_meta_context {
     };
     std::string                 name;
     std::vector<backend_config> backend_configs;
+    ggml_backend_buffer_ptr     input_pack;
     ggml_context_ptr            ctx;
     std::vector<ggml_cgraph *>  cgraphs_aux;
     std::vector<ggml_tensor *>  nodes_aux;
@@ -2230,6 +2231,50 @@ bool ggml_backend_meta_can_async_input(const ggml_tensor * tensor) {
     }
     const auto ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     return ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ss.n_segments == 1 && ss.nr[0] == 1;
+}
+
+bool ggml_backend_meta_pack_input(ggml_backend_t backend, int n, ggml_tensor * const * src, ggml_tensor * const * dst) {
+    if (ggml_backend_meta_n_backends(backend) != 4 || n > 64) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_meta_context *) backend->context;
+    using pack_fn = bool (*)(ggml_backend_t *, int, ggml_tensor * const *, ggml_tensor * const *, void *, size_t);
+    ggml_backend_t ranks[4];
+    ggml_tensor * out[4*64];
+    auto dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    auto pack = (pack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_input_pack");
+    if (!pack) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!ggml_backend_meta_can_async_input(dst[i]) || ggml_nbytes(dst[i]) != ggml_nbytes(src[i])) {
+            return false;
+        }
+    }
+    for (int j = 0; j < 4; ++j) {
+        ranks[j] = ggml_backend_meta_simple_backend(backend, j);
+        if (ggml_backend_dev_backend_reg(ggml_backend_get_device(ranks[j])) != reg) {
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            out[j*n + i] = ggml_backend_meta_buffer_simple_tensor(dst[i], j);
+        }
+    }
+
+    const auto type = ggml_backend_dev_host_buffer_type(dev);
+    constexpr size_t bytes = 1 << 20;
+    if (!type) {
+        return false;
+    }
+    if (!ctx->input_pack) {
+        ctx->input_pack.reset(ggml_backend_buft_alloc_buffer(type, bytes));
+    }
+    // cudaMallocHost may have fallen back to a pageable CPU buffer.
+    if (!ctx->input_pack || ggml_backend_buffer_get_type(ctx->input_pack.get()) != type) {
+        return false;
+    }
+    return pack(ranks, n, src, out, ggml_backend_buffer_get_base(ctx->input_pack.get()), bytes);
 }
 
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {

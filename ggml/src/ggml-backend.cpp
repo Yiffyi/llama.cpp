@@ -2353,6 +2353,44 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// A single pinned staging area belongs to each meta backend. Only batch a
+// complete set of host reads, under the existing one-copy lifetime rule.
+bool ggml_backend_meta_pack_input(ggml_backend_t backend, int n, ggml_tensor * const * src, ggml_tensor * const * dst);
+
+static bool ggml_backend_sched_pack_input(ggml_backend_sched_t sched, ggml_backend_sched_split * split) {
+    static const bool enabled = [] {
+        const char * v = getenv("H100_INPUT_PACK");
+        return v && atoi(v) > 0;
+    }();
+    const int id = split->backend_id;
+    ggml_backend_t backend = sched->backends[id];
+    if (!enabled || split->n_inputs < 4 || !sched->fast_async_host_input[id] || !ggml_backend_is_meta(backend) ||
+            sched->n_copies != 1 || sched->events[id][sched->cur_copy] != nullptr ||
+            (sched->prefetch_split >= 0 && split == sched->splits + sched->prefetch_split && sched->n_prefetched)) {
+        return false;
+    }
+    ggml_tensor * src[64];
+    ggml_tensor * dst[64];
+    int n = 0;
+    for (int i = 0; i < split->n_inputs; ++i) {
+        ggml_tensor * t = split->inputs[i].tensor;
+        if (ggml_backend_sched_is_host_weight(t) || !ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i])) {
+            continue;
+        }
+        const auto buf = t->view_src ? t->view_src->buffer : t->buffer;
+        const auto input_backend = ggml_backend_sched_get_tensor_backend(sched, t);
+        if (n >= 64 || !input_backend || ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU ||
+                !buf || !ggml_backend_buffer_is_host(buf) || !ggml_is_contiguous(t) || ggml_nbytes(t) == 0 ||
+                ggml_nbytes(t) > 256*1024) {
+            return false;
+        }
+        src[n] = t;
+        dst[n] = ggml_backend_sched_split_input_copy(sched, split, i);
+        ++n;
+    }
+    return n >= 4 && ggml_backend_meta_pack_input(backend, n, src, dst);
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2376,8 +2414,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        const bool packed = ggml_backend_sched_pack_input(sched, split);
+        bool host_read_pending = packed;
+        for (int input_id = 0; !packed && input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
