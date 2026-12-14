@@ -13,11 +13,11 @@ ctx=${CTX_PER_SLOT:-278528}
 threads=${THREADS:-16}
 [[ $slots =~ ^[12]$ ]] || { echo 'Use SLOTS=1 or SLOTS=2' >&2; exit 2; }
 if (( slots == 1 )); then
-    batch=${BATCH:-8192}
+    batch=${BATCH:-16384}
     ubatch=${UBATCH:-2048}
 else
-    batch=${BATCH:-7168}
-    ubatch=${UBATCH:-1792}
+    batch=${BATCH:-12288}
+    ubatch=${UBATCH:-1536}
     export HUIHUI_PREFILL_PER_DECODE=${MIXED_PREFILL:-$ubatch}
     export HUIHUI_SHORT_FIRST=${SHORT_FIRST:-1}
     export HUIHUI_DECODE_BURST=${DECODE_BURST:-24}
@@ -36,13 +36,13 @@ if [[ -r /sys/fs/cgroup/cpu.max ]]; then
         if (( threads < 1 )); then threads=1; fi
     fi
 fi
-printf 'SM90 slots=%s tokens/slot=%s batch=%s microbatch=%s cpu=%s\n' "$slots" "$ctx" "$batch" "$ubatch" "$threads" >&2
+printf 'SM90 slots=%s tokens/slot=%s batch=%s microbatch=%s cpu=%s draft=%s nccl_ctas=%s\n' "$slots" "$ctx" "$batch" "$ubatch" "$threads" "$draft_devices" "$NCCL_MAX_CTAS" >&2
 exec "$server" -m "$MODEL" --alias deepseek-v4.1-flash-abliterated --offline --no-webui \
     --device CUDA0,CUDA1,CUDA2,CUDA3 -ngl all --split-mode tensor --tensor-split 1,1,1,1 \
     --load-mode mmap --lazy-mode on --fit off --no-repack --no-warmup \
     -np "$slots" -c "$((ctx*slots))" --no-kv-unified --cont-batching \
     -b "$batch" -ub "$ubatch" -t "$threads" --threads-http 6 -fa on -ctk f16 -ctv f16 \
-    --spec-type draft-dspark --spec-draft-model "$DRAFT_MODEL" --spec-draft-device CUDA3 \
+    --spec-type draft-dspark --spec-draft-model "$DRAFT_MODEL" --spec-draft-device "$draft_devices" \
     --spec-draft-ngl all --spec-draft-n-max 5 --spec-draft-backend-sampling --spec-draft-n-ubatch 256 \
     --cache-prompt --cache-ram "${CACHE_RAM:-32768}" --no-cache-idle-slots \
     --ctx-checkpoints "${CTX_CHECKPOINTS:-72}" --checkpoint-min-step "${CHECKPOINT_STEP:-4096}" \
