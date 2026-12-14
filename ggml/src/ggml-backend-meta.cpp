@@ -2301,14 +2301,19 @@ void ggml_backend_meta_write_features(ggml_backend_t backend, ggml_backend_t wri
     if (check) {
         // Compare to the rank that the normal host extraction reads.
         const size_t width = ggml_nbytes(src)/n;
+        size_t kept = 0;
         std::vector<char> ref(ggml_nbytes(src)), out(width);
         ggml_backend_tensor_get_async(backend, src, ref.data(), 0, ref.size());
         ggml_backend_synchronize(backend);
         for (size_t j = 0; j < n; j++) {
+            if (rows[j] < 0) {
+                continue;
+            }
+            ++kept;
             ggml_backend_tensor_get(dst, out.data(), rows[j]*dst->nb[1] + offset, width);
             GGML_ASSERT(memcmp(out.data(), ref.data() + width*j, width) == 0);
         }
-        GGML_LOG_INFO("H100BRIDGE identical: n=%zu values=%zu\n", n, ggml_nelements(src));
+        GGML_LOG_INFO("H100BRIDGE identical: n=%zu kept=%zu values=%zu\n", n, kept, kept*width/sizeof(float));
     }
 }
 

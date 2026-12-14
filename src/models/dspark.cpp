@@ -238,7 +238,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
 
     // confidence head is optional
-    const bool has_conf = model.dspark_conf_proj != nullptr;
+    const bool has_conf = model.dspark_conf_proj != nullptr && g.cparams.embeddings_nextn;
 
     // rnn head: gated state carried across block positions
     const bool is_rnn = model.dspark_joint_proj != nullptr;

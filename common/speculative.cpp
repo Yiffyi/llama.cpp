@@ -1146,7 +1146,12 @@ protected:
 
             use_dev_features = opt.dev_features && ascending && (env == nullptr || atoi(env) != 0);
             if (use_dev_features) {
-                llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+                const char * compact = std::getenv("H100_BRIDGE_WINDOW");
+                if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && compact && std::atoi(compact) && swa_bound > 0) {
+                    llama_set_embeddings_layer_inp_dev_window(ctx_tgt, swa_bound);
+                } else {
+                    llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+                }
                 use_dev_features = llama_supports_embd_row(ctx_dft);
                 if (!use_dev_features) {
                     llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
@@ -1155,7 +1160,16 @@ protected:
             LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
         }
 
-        llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
+        // The anchor-first greedy chain does not read the confidence
+        // vector when the caller accepts every draft position. Other
+        // DSpark variants can carry required state through h_nextn.
+        static const bool skip_confidence = [] {
+            const char * v = std::getenv("H100_SKIP_CONF");
+            return v && std::atoi(v) == 1;
+        }();
+        const bool need_features = !skip_confidence || !dspark_argmax || !opt.nextn_masked ||
+                                   this->params.p_min > 0.0f;
+        llama_set_embeddings_nextn(ctx_dft, need_features, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 

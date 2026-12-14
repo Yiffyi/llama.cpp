@@ -121,6 +121,10 @@ static void ggml_backend_cuda_write_features(ggml_backend_t      backend,
                 offset + width <= dst->nb[1] && ggml_is_contiguous(dst) &&
                 ggml_backend_buffer_get_type(dst->buffer) == ggml_backend_cuda_buffer_type(ctx->device));
     for (size_t i = 0; i < n;) {
+        if (rows[i] == -1) {
+            ++i;
+            continue;
+        }
         size_t end = i + 1;
         while (end < n && int64_t(rows[end]) == int64_t(rows[end - 1]) + 1) {
             ++end;

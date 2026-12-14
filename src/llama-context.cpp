@@ -1510,14 +1510,15 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
-void llama_context::set_embeddings_layer_inp_dev(bool value) {
+void llama_context::set_embeddings_layer_inp_dev(bool value, uint32_t window) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
-    if (cparams.embeddings_layer_inp_dev != value) {
+    if (cparams.embeddings_layer_inp_dev != value || layer_inp_window != window) {
         sched_need_reserve = true;
     }
 
     cparams.embeddings_layer_inp_dev = value;
+    layer_inp_window = window;
 
     layer_inp_dev_alloc();
 }
@@ -1560,6 +1561,8 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev_dev = nullptr;
     layer_inp_backend = nullptr;
     buf_layer_inp_dev.reset();
+    buf_layer_inp_full.reset();
+    layer_inp_rows.clear();
     ctx_layer_inp_dev.reset();
 
     if (!cparams.embeddings_layer_inp_dev) {
@@ -1575,14 +1578,11 @@ void llama_context::layer_inp_dev_alloc() {
     }
 
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     ctx_layer_inp_dev.reset(ggml_init(params));
-
-    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
-    ggml_set_name(layer_inp_dev, "layer_inp_dev");
 
     // A single rank already holds all three mirrored target features.
     // Keep the reader's buffer on that rank to avoid replicating it on
@@ -1598,6 +1598,12 @@ void llama_context::layer_inp_dev_alloc() {
     }
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
+    uint32_t capacity = cparams.n_batch;
+    if (layer_inp_backend && layer_inp_window && !cparams.kv_unified) {
+        capacity = std::min<uint64_t>(capacity, uint64_t(layer_inp_window)*cparams.n_seq_max);
+    }
+    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, capacity);
+    ggml_set_name(layer_inp_dev, "layer_inp_dev");
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
@@ -1620,6 +1626,63 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
     }
+}
+
+// The SWA draft injects only a suffix of each sequence. Map original token
+// indices once per batch, before the target splits it into ubatches. The
+// order inside an ubatch may differ from the order in the original batch.
+bool llama_context::layer_inp_map_batch(const llama_batch_ext & batch) {
+    layer_inp_rows.clear();
+    if (!layer_inp_dev || batch.tokens.size() <= size_t(layer_inp_dev->ne[1])) {
+        return true;
+    }
+    GGML_ASSERT(layer_inp_window && layer_inp_dev_dev != model.dev_output());
+    std::vector<int32_t> last(cparams.n_seq_max, -1);
+    bool compact = true;
+    for (int32_t i = 0; i < (int32_t) batch.tokens.size(); ++i) {
+        const auto & t = batch.tokens[i];
+        if (t.seq_ids.size() != 1 || t.has_embd || t.id == LLAMA_TOKEN_NULL) {
+            compact = false;
+            break;
+        }
+        const uint32_t id = *t.seq_ids.begin();
+        if (id >= last.size() || (last[id] >= 0 &&
+                (last[id] + 1 != i || t.pos[0] <= batch.tokens[last[id]].pos[0]))) {
+            compact = false;
+            break;
+        }
+        last[id] = i;
+    }
+    if (compact) {
+        layer_inp_rows.assign(batch.tokens.size(), -1);
+        int32_t row = 0;
+        for (int32_t i = 0; i < (int32_t) batch.tokens.size(); ++i) {
+            const auto & t = batch.tokens[i];
+            if ((uint32_t) (last[*t.seq_ids.begin()] - i) < layer_inp_window) {
+                layer_inp_rows[i] = row++;
+            }
+        }
+        GGML_ASSERT(row <= layer_inp_dev->ne[1]);
+        return true;
+    }
+
+    // Repeated positions (for example, image spans) can require more rows
+    // than the position window. Grow once, retaining the old tensor until
+    // context teardown. Its identity is part of the reader's graph key.
+    LLAMA_LOG_INFO("%s: switching to a full layer input buffer\n", __func__);
+    auto * full = ggml_get_tensor(ctx_layer_inp_dev.get(), "layer_inp_dev_full");
+    if (!full) {
+        full = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, layer_inp_dev->ne[0], cparams.n_batch);
+        ggml_set_name(full, "layer_inp_dev_full");
+    }
+    auto * buft = ggml_backend_buffer_get_type(buf_layer_inp_dev.get());
+    buf_layer_inp_full.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
+    if (!buf_layer_inp_full) {
+        LLAMA_LOG_ERROR("%s: could not grow layer input device buffer\n", __func__);
+        return false;
+    }
+    layer_inp_dev = full;
+    return true;
 }
 
 bool llama_context::h_nextn_dev_alloc() {
@@ -2431,6 +2494,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
+    if (!layer_inp_map_batch(batch_inp)) {
+        return -2;
+    }
+
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
@@ -2471,6 +2538,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     do {
         const auto & ubatch = mctx->get_ubatch();
+
+        if (inject_src && !inject_src->layer_inp_rows.empty() && ubatch.embd_row) {
+            const auto & map = inject_src->layer_inp_rows;
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const uint32_t idx = ubatch.embd_row[i];
+                if (idx >= map.size() || map[idx] < 0) {
+                    LLAMA_LOG_ERROR("%s: requested layer input row %u outside the retained window\\n", __func__, idx);
+                    return -1;
+                }
+                ubatch.embd_row[i] = map[idx];
+            }
+        }
 
         // count the outputs in this ubatch
         {
@@ -2652,14 +2731,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 return bridge && atoi(bridge) == 2;
             }();
             static thread_local int checked = 0;
-            const bool compare = check && ubatch.n_tokens <= 16 && checked++ < 120;
+            const auto * rows = ubatch.data->batch_idxs.data();
+            std::vector<int32_t> mapped;
+            if (!layer_inp_rows.empty()) {
+                mapped.resize(ubatch.n_tokens);
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    GGML_ASSERT((size_t) rows[i] < layer_inp_rows.size());
+                    mapped[i] = layer_inp_rows[rows[i]];
+                }
+                rows = mapped.data();
+            }
+            const bool active = mapped.empty() || std::any_of(mapped.begin(), mapped.end(), [](int32_t r) { return r >= 0; });
+            const bool compare = check && active && checked++ < 120;
             size_t offset = 0;
             for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
                 if (cparams.embeddings_layer_inp[il]) {
                     auto * t = res->get_layer_inp(il);
                     GGML_ASSERT(t && ggml_nelements(t) == int64_t(model.hparams.n_embd)*ubatch.n_tokens);
-                    ggml_backend_meta_write_features(ggml_backend_sched_get_tensor_backend(sched.get(), t),
-                        layer_inp_backend, t, layer_inp_dev, ubatch.data->batch_idxs.data(), ubatch.n_tokens, offset, compare);
+                    if (active) {
+                        ggml_backend_meta_write_features(ggml_backend_sched_get_tensor_backend(sched.get(), t),
+                            layer_inp_backend, t, layer_inp_dev, rows, ubatch.n_tokens, offset, compare);
+                    }
                     offset += model.hparams.n_embd*sizeof(float);
                 }
             }
@@ -4940,6 +5032,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
+}
+
+void llama_set_embeddings_layer_inp_dev_window(llama_context * ctx, uint32_t window) {
+    ctx->set_embeddings_layer_inp_dev(true, window);
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {
