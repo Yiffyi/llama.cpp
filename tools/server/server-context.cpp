@@ -4817,11 +4817,32 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Queue a plain DSpark injection while the target finishes its
+        // small verification graph. Feature ordering is handled by the two
+        // contexts. All output sampling still happens after synchronization.
+        static const bool early = [] {
+            const char * v = getenv("H100_PREINJECT");
+            return v && atoi(v) == 1;
+        }();
+        const auto & types = params_base.speculative.types;
+        bool preinject = early && spec && has_output && batch.view.size() <= 6 &&
+                std::count(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) == 1 &&
+                std::all_of(types.begin(), types.end(), [](auto t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_NONE;
+                });
+        for (int i = off; preinject && i < off + batch.view.size(); ++i) {
+            preinject &= !batch.tokens[i].is_prompt && batch.tokens[i].output;
+        }
+        bool injected = false;
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && preinject) {
+                injected = common_speculative_process(spec.get(), batch.view);
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4884,10 +4905,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = injected;
+            if (!preinject) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

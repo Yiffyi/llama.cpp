@@ -1165,7 +1165,8 @@ protected:
         // DSpark variants can carry required state through h_nextn.
         static const bool skip_confidence = [] {
             const char * v = std::getenv("H100_SKIP_CONF");
-            return v && std::atoi(v) == 1;
+            const char * d = std::getenv("H100_SHORT_VERIFY");
+            return v && std::atoi(v) == 1 && !(d && std::atoi(d) == 2);
         }();
         const bool need_features = !skip_confidence || !dspark_argmax || !opt.nextn_masked ||
                                    this->params.p_min > 0.0f;
@@ -1644,8 +1645,28 @@ public:
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
+            static const bool adaptive = [] {
+                const char * v = std::getenv("H100_SHORT_VERIFY");
+                return v && std::atoi(v) == 2;
+            }();
+            static const float threshold = [] {
+                const char * v = std::getenv("H100_CONF_CUT");
+                return v ? std::strtof(v, nullptr) : 0.60f;
+            }();
+            int n_verify = n_block_tokens;
+            // Pick one of two stable verification shapes. The target
+            // verifies each retained proposal normally. Never modify
+            // probabilities for rejection sampling or a nonzero p_min.
+            if (adaptive && dspark_argmax && sample_from_anchor && n_block_tokens == 5 &&
+                    !has_markov_context && params.p_min == 0.0f && params.n_min <= 2 &&
+                    threshold > 0.0f && threshold <= 1.0f) {
+                const float * scores = llama_get_embeddings_nextn(ctx_dft);
+                if (scores && scores[(beg + 2)*(size_t) n_embd_dec] < threshold) {
+                    n_verify = 2;
+                }
+            }
             const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+            for (int32_t i = i_draft_beg; i < n_verify; ++i) {
                 const int32_t idx = beg + i;
 
                 if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
