@@ -1143,6 +1143,7 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    int decode_rounds_before_prefill = 0;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -4017,6 +4018,46 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        // Local, opt-in interactive profile. Limit prefill work between decode
+        // steps only when another request is already generating.
+        static const int prefill_per_decode = [] {
+            const char * s = getenv("HUIHUI_PREFILL_PER_DECODE");
+            return s ? std::max(0, atoi(s)) : 0;
+        }();
+        int prompt_limit = prefill_per_decode > 0 && batch.size() > 0 ?
+            std::min<int>(n_batch, batch.size() + prefill_per_decode) : n_batch;
+        // Interleave bursts of decoding with prompt chunks. Do not defer
+        // first admission (a new turn could have an exact prefix hit), a
+        // second decode, or a prefill when nothing else is generating.
+        static const int decode_burst = [] {
+            const char * v = getenv("HUIHUI_DECODE_BURST");
+            return v ? std::clamp(atoi(v), 1, 128) : 1;
+        }();
+        if (prefill_per_decode > 0 && decode_burst > 1 && slots.size() == 2 &&
+                batch.size() > 0 && generating.size() == 1 && params_base.cont_batching) {
+            auto & other = &slots[0] == generating[0] ? slots[1] : slots[0];
+            if (!other.task || other.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                    other.task->is_child() || other.task->is_parent() || other.task->tokens.has_mtmd) {
+                decode_rounds_before_prefill = 0;
+            } else if (other.state == SLOT_STATE_STARTED) {
+                decode_rounds_before_prefill = decode_burst - 1;
+            } else if (other.state == SLOT_STATE_PROCESSING_PROMPT) {
+                if (generating[0]->stats.n_gen == 1) {
+                    decode_rounds_before_prefill = decode_burst - 1;
+                }
+                if (decode_rounds_before_prefill > 0) {
+                    prompt_limit = batch.size();
+                    --decode_rounds_before_prefill;
+                } else {
+                    decode_rounds_before_prefill = decode_burst - 1;
+                }
+            } else {
+                decode_rounds_before_prefill = 0;
+            }
+        } else {
+            decode_rounds_before_prefill = 0;
+        }
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
@@ -4024,8 +4065,43 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+            // The base server always walks slot 0 first. With two private
+            // slots a long prefill could therefore hide a new request in slot
+            // 1 until the first prefill finished. Give a newly started request
+            // a chance to resolve its cache hit, then prefer the shorter
+            // remaining prefill. Preserve order for equal or non-text tasks.
+            std::vector<server_slot *> prompt_order;
+            prompt_order.reserve(slots.size());
+            for (auto & s : slots) {
+                prompt_order.push_back(&s);
+            }
+            static const bool allow_short_first = [] {
+                const char * v = getenv("HUIHUI_SHORT_FIRST");
+                return v && atoi(v) == 1;
+            }();
+            bool long_waiter = false;
+            if (allow_short_first && prompt_order.size() == 2) {
+                auto eligible = [](const server_slot & s) {
+                    return (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) &&
+                        s.task && s.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        !s.task->is_child() && !s.task->is_parent() && !s.task->tokens.has_mtmd;
+                };
+                if (eligible(slots[0]) && eligible(slots[1])) {
+                    auto remaining = [](const server_slot & s) {
+                        const int64_t total = s.task->n_tokens();
+                        return s.state == SLOT_STATE_STARTED ? total : total - s.prompt.n_tokens();
+                    };
+                    const bool first_new = slots[0].state == SLOT_STATE_STARTED;
+                    const bool second_new = slots[1].state == SLOT_STATE_STARTED;
+                    if ((second_new && !first_new) ||
+                        (first_new == second_new && remaining(slots[1]) < remaining(slots[0]))) {
+                        std::swap(prompt_order[0], prompt_order[1]);
+                    }
+                    long_waiter = remaining(*prompt_order[1]) > n_ubatch;
+                }
+            }
+            iterate(prompt_order, [&](server_slot & slot) {
+                if (!add_ok || batch.size() >= prompt_limit) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4499,7 +4575,9 @@ private:
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    const int limit = slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.can_split() && !input_tokens.has_mtmd ? prompt_limit : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4569,6 +4647,14 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+
+                    // Let a short follow-up reach the client without waiting
+                    // for the other sequence to run another large microbatch.
+                    if (long_waiter && n_tokens_prev == 0 && n_tokens_cur > 0 &&
+                            &slot == prompt_order[0] && n_tokens_cur <= 128 &&
+                            slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                        add_ok = false;
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
