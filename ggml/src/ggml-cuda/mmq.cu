@@ -3,6 +3,10 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-mxpp.cuh"
+#endif
+
 #include <climits>
 #include <cstdint>
 
@@ -404,6 +408,56 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int fast_mx = [] {
+        const char * v = getenv("H100_MXPP");
+        return v ? atoi(v) : 0;
+    }();
+    const bool expert_shape = (ne00 == 5120 && (ne01 == 640 || ne01 == 512)) ||
+                              (ne01 == 5120 && (ne00 == 640 || ne00 == 512));
+    if (fast_mx && expert_shape && cc == GGML_CUDA_CC_HOPPER && !fusion && !use_native_fp4 &&
+            src0->type == GGML_TYPE_MXFP4 && dst->type == GGML_TYPE_F32 && J_best == 32 &&
+            ne02 == 384 && ne03 == 1 && ne13 == 1 && n_expert_used == 6 && ne12 >= 32 && ne12 <= 16384 &&
+            s01 == ne00/32 && s02 == ne01*s01 && s1 == ne01 && ggml_is_contiguous(dst) &&
+            !((uintptr_t(src0_d) & 3) || (uintptr_t(args.y) & 15))) {
+        // Only replace fully tiled grids. For a small split-K grid the generic
+        // kernel can use a different reduction order.
+        const int nsm = ggml_cuda_info().devices[id].nsm;
+        const int rows = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1).I;
+        const int tiles = ntj*((ne01 + rows - 1)/rows);
+        const int waves = (tiles + nsm - 1)/nsm;
+        if (100*tiles/(nsm*waves) >= 90) {
+            static std::atomic<int> checks{0};
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (fast_mx == 2) {
+                CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+            }
+            const bool check = fast_mx == 2 && capture == cudaStreamCaptureStatusNone &&
+                               ne12 <= 2112 && checks++ < 36;
+            auto * out = (float *) dst_d;
+            if (check) {
+                CUDA_CHECK(cudaMalloc(&out, ggml_nbytes(dst)));
+                CUDA_CHECK(cudaMemcpyAsync(out, dst_d, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, stream));
+            }
+            constexpr size_t smem = 2*(64*17 + 32*36)*sizeof(int);
+            h100_mxpp<32><<<ntj*(ne01/64), dim3(32,4), smem, stream>>>(
+                (const block_mxfp4 *) src0_d, (const block_q8_1_mmq *) args.y, args.ids_dst, args.tile_spec,
+                out, ne01, ne00, ne_get_rows, s1);
+            CUDA_CHECK(cudaGetLastError());
+            if (check) {
+                ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+                std::vector<float> a(ggml_nelements(dst)), b(a.size());
+                CUDA_CHECK(cudaMemcpyAsync(a.data(), dst_d, ggml_nbytes(dst), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(b.data(), out, ggml_nbytes(dst), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaFree(out));
+                GGML_ASSERT(memcmp(a.data(), b.data(), ggml_nbytes(dst)) == 0);
+                GGML_LOG_INFO("H100MXPP identical: k=%d m=%d n=%d values=%zu\n", (int) ne00, (int) ne01, (int) ne12, a.size());
+            }
+            return;
+        }
+    }
+#endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
