@@ -46,7 +46,7 @@ The tested draft had SHA-256 `1894bc311f66f248e49eec8130e27583bcb81b937e6e12e809
 
 ## Serve locally
 
-With `MODEL` and `DRAFT_MODEL` set, run `./serve.sh` for a single slot or `SLOTS=2 ./serve.sh` for occasional parallel requests. Use one server at a time. Override `SERVER` for an out-of-tree build. The wrapper binds to loopback on port 18091 with no authentication. It disables the web UI, network downloads and idle sleep. The first request initializes the compute graphs. Warm the host lookup table on machines with slow page faults before measuring latency.
+With `MODEL` and `DRAFT_MODEL` set, run `./serve.sh` for a single slot or `SLOTS=2 ./serve.sh` for occasional parallel requests. Use one server at a time. Override `SERVER` for an out-of-tree build. The wrapper binds to loopback on port 18091 with no authentication. It disables the web UI, network downloads and idle sleep. The first request initializes the compute graphs. On Linux the wrapper warms the mapped host lookup table as the model loads.
 
 Each slot has a budget of 278,528 tokens. A 262,144-token input including the template leaves 16,384 positions for output and further history. The server retains the active KV state, uses up to 32 GiB of RAM for displaced prefixes, and can keep up to 72 checkpoints per slot. Checkpoints follow batch boundaries. Reuse depends on identical token prefixes, including tool definitions, system text and reasoning settings. Prefixes are evicted under pressure and lost at shutdown.
 
@@ -76,6 +76,8 @@ During six-position verification, `H100_PAIR` shares Q8 activation quantization 
 `H100_SKIP_CONF` avoids the confidence projection and its host copy for a greedy anchor-first DSpark draft when the confidence threshold is disabled. The target still verifies all proposals.
 
 `H100_PAR_MIX` runs the next-layer mixing coefficients alongside work using the previous coefficients. `H100_PAR_Q` runs independent query and key/value projections on separate streams. Both are restricted to matching six-position subgraphs. Set `H100_PAR_MIX=2` or `H100_BRIDGE=2` to compare selected values against the standard paths. `H100_PAR_Q=2` logs the stream boundaries. Use the same prompt and batching configuration when comparing generated output. Changing the batch shape or restoring a checkpoint can change floating-point rounding and the final text.
+
+The Engram table is accessed through a read-only local file mapping. Even after the file is cached, the first request may still pay for page faults in the server process. With enough RAM, `H100_TOUCH_TABLE=16` reads one byte per page with up to 16 workers during model loading. This can add substantial startup time if the file cache is cold. No pages are locked. Set `H100_TOUCH_TABLE=0` to skip the sweep. If the table cannot stay resident, also set `H100_ENGRAM_RESIDENT=0` to restore on-demand row prefetching. Other platforms retain the ordinary loader behavior.
 
 The loader divides large expert tensors into disjoint ranges with four host workers per rank. They copy strided data to temporary contiguous chunks before uploading. Use `H100_LOAD_PACK=2` to compare the first layer's three expert tensors with the mapped source after upload. Set `H100_LOAD_PACK=0 H100_LOAD_DEMAND=0` to restore the original transfer and prefetch behavior. `H100_SCORE_MIB` is a target for one score chunk. It does not limit total device memory. The fast paths are opt-in outside this wrapper.
 

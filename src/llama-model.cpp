@@ -25,6 +25,11 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#include <future>
+#endif
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -1898,6 +1903,47 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+#if defined(__linux__)
+// An opt-in warmup for a fully staged local table. Populate this process's
+// page tables as well as the file cache. No pages are pinned or locked.
+static void llama_warm_engram(const ggml_tensor * table) {
+    const char * value = std::getenv("H100_TOUCH_TABLE");
+    const int workers = value ? std::min(16, std::atoi(value)) : 0;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (workers <= 0 || page_size <= 0) {
+        return;
+    }
+
+    const auto start = ggml_time_us();
+    const size_t page = size_t(page_size);
+    const size_t len = ggml_nbytes(table);
+    const auto * data = static_cast<const uint8_t *>(table->data);
+    const size_t prefix = reinterpret_cast<uintptr_t>(data) % page;
+    void * base = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(data) - prefix);
+    const size_t span = len + prefix;
+    const size_t step = (span + workers * page - 1) / (workers * page) * page;
+
+    // The loader marks lazy ranges random. Enable readahead during the
+    // sweep, then restore random access for sparse lookups at inference.
+    madvise(base, span, MADV_NORMAL);
+    std::vector<std::future<void>> jobs;
+    for (size_t offset = 0; offset < span; offset += step) {
+        jobs.emplace_back(std::async(std::launch::async | std::launch::deferred, [=] {
+            const auto * bytes = static_cast<const volatile uint8_t *>(data);
+            const size_t end = std::min(span, offset + step);
+            for (size_t i = offset; i < end; i += page) {
+                (void) bytes[i == 0 ? 0 : i - prefix];
+            }
+        }));
+    }
+    for (auto & job : jobs) {
+        job.get();
+    }
+    madvise(base, span, MADV_RANDOM);
+    LLAMA_LOG_INFO("%s: mapped Engram %.1f MiB in %.2f s\n", __func__, len / 1048576.0, (ggml_time_us() - start) * 1e-6);
+}
+#endif
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2222,6 +2268,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
     }
+
+#if defined(__linux__)
+    if (arch == LLM_ARCH_DEEPSEEK41 && use_mmap_buffer && per_layer_tok_embd &&
+            ml.lazy.has(per_layer_tok_embd) && ggml_nbytes(per_layer_tok_embd) > 0 &&
+            per_layer_tok_embd->data && per_layer_tok_embd->buffer && ggml_backend_buffer_is_host(per_layer_tok_embd->buffer)) {
+        llama_warm_engram(per_layer_tok_embd);
+    }
+#endif
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
