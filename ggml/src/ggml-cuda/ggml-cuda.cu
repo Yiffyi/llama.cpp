@@ -1371,6 +1371,11 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 // (NCCL communicators or the internal AllReduce pipeline) are initialised
 // eagerly during comm_init so any init failure surfaces at startup rather
 // than mid-run.
+#if defined(GGML_USE_NCCL) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define H100_SMALL_REDUCE
+#include "ggml-cuda/h100-reduce.cuh"
+#endif
+
 struct ggml_backend_cuda_comm_context {
     using try_allreduce_fn = bool(*)(ggml_backend_cuda_comm_context *, struct ggml_tensor **);
 
@@ -1400,6 +1405,9 @@ struct ggml_backend_cuda_comm_context {
 
 #ifdef GGML_USE_NCCL
     std::vector<ncclComm_t>     comms;
+#ifdef H100_SMALL_REDUCE
+    std::unique_ptr<h100_reduce_state> h100;
+#endif
 #endif // GGML_USE_NCCL
 
     ~ggml_backend_cuda_comm_context() {
@@ -1454,6 +1462,11 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
     const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
     if (type != GGML_TYPE_F32 || small) {
+#ifdef H100_SMALL_REDUCE
+        if (comm_ctx->h100 && comm_ctx->h100->reduce(tensors, ne)) {
+            return true;
+        }
+#endif
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
@@ -1625,6 +1638,15 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+#ifdef H100_SMALL_REDUCE
+        const char * v = getenv("H100_SMALL_AR");
+        if (n == 4 && v && atoi(v) > 0 && ggml_cuda_p2p_enabled()) {
+            auto h100 = std::make_unique<h100_reduce_state>();
+            if (h100->init(ret->backends, ret->comms, atoi(v))) {
+                ret->h100 = std::move(h100);
+            }
+        }
+#endif
         return;
     }
 
@@ -2396,8 +2418,24 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+static bool h100_verification_shape(const ggml_cgraph * cgraph) {
+    static const int n = [] {
+        const char * v = getenv("H100_VERIFY_SHAPE");
+        return v ? atoi(v) : 0;
+    }();
+    if (n < 2 || n > 8 || cgraph->n_nodes < 2 || cgraph->uid == 0) {
+        return false;
+    }
+    const ggml_tensor * out = cgraph->nodes[cgraph->n_nodes - 1];
+    return out->type == GGML_TYPE_F32 && out->ne[1] == n && out->ne[2] == 1 && out->ne[3] == 1 &&
+           (out->ne[0] == 5120 || out->ne[0] == 129280);
+}
+
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Keep the repeated verification graph separate from prompt and final-token
+    // graphs sharing its metadata address. Full property checks still apply.
+    const auto * key = reinterpret_cast<const unsigned char *>(cgraph->nodes[0]);
+    return key + (h100_verification_shape(cgraph) ? 1 : 0);
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -2829,7 +2867,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+            // With a warmed CUDA pool the verification pass is expected to
+            // repeat. Capture it immediately on a changed shape.
+            static const bool eager = [] {
+                const char * v = getenv("H100_EAGER_VERIFY");
+                return v && atoi(v) == 1;
+            }();
+            if (eager && h100_verification_shape(cgraph) && properties_changed && !graph->instances.empty()) {
+                graph->warmup_complete = true;
+                use_cuda_graph = true;
+                cuda_graph_update_required = true;
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;

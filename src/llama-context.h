@@ -408,6 +408,9 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    // Optional separate graph allocation for DSpark injection (no logits).
+    ggml_backend_sched_ptr sched_inject;
+    llm_graph_result * gf_inject_active = nullptr;
 
     sched_params sched_params_cur;
 

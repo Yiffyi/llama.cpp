@@ -34,12 +34,12 @@ static __device__ void dsv4_hc_comb_norm_rows(float * comb, float eps) {
     }
 }
 
-static __global__ void dsv4_hc_comb_f32(
+static __device__ __forceinline__ void dsv4_hc_comb_row(
         const float * mixes,
         const float * scale,
         const float * base,
         float * dst,
-        int64_t n_tokens,
+        int64_t it,
         int64_t sm0,
         int64_t sm1,
         int64_t ss0,
@@ -50,15 +50,6 @@ static __global__ void dsv4_hc_comb_f32(
         float eps,
         int32_t n_iter) {
     constexpr int comb_offset = 2*DSV4_HC;
-
-    ggml_cuda_pdl_lc();
-    const int64_t it = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-
-    if (it >= n_tokens) {
-        return;
-    }
-
-    ggml_cuda_pdl_sync();
 
     const float scale_comb = scale[2*ss0];
     float comb[DSV4_HC*DSV4_HC];
@@ -99,6 +90,34 @@ static __global__ void dsv4_hc_comb_f32(
             dst[idst*sd0 + isrc*sd1 + it*sd2] = comb[idx];
         }
     }
+}
+
+static __global__ void dsv4_hc_comb_f32(
+        const float * mixes,
+        const float * scale,
+        const float * base,
+        float * dst,
+        int64_t n_tokens,
+        int64_t sm0,
+        int64_t sm1,
+        int64_t ss0,
+        int64_t sb0,
+        int64_t sd0,
+        int64_t sd1,
+        int64_t sd2,
+        float eps,
+        int32_t n_iter) {
+
+    ggml_cuda_pdl_lc();
+    const int64_t it = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (it >= n_tokens) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    dsv4_hc_comb_row(mixes, scale, base, dst, it, sm0, sm1, ss0, sb0, sd0, sd1, sd2, eps, n_iter);
 }
 
 template <bool gated, typename T>
@@ -407,3 +426,5 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
 }
+
+#include "h100-hc.cuh"

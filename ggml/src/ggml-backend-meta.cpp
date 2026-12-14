@@ -523,7 +523,7 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
-        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync, int depth = 0) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
     // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
@@ -966,7 +966,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
                 continue;
             }
-            src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
+            src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true, depth + 1);
             GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         }
 
@@ -1014,7 +1014,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_NONE: {
                 if (tensor->view_src != nullptr) {
                     // full-tensor view created with ggml_view_tensor, transparent for the split state
-                    split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+                    split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync, depth + 1);
                 } else {
                     split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                 }
@@ -1270,6 +1270,44 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
+        // A shape change can invalidate the split-state cache part way through
+        // a graph. The release build's recursive split calculation can use
+        // over 30 KiB per edge. Warm deeper dependencies in postorder on the
+        // heap, keeping the regular short path and the original split rules.
+        if (depth >= 16) {
+            struct frame {
+                const ggml_tensor * node;
+                int next;
+                bool sync;
+            };
+            std::vector<frame> todo {{ tensor, 0, assume_sync }};
+            while (!todo.empty()) {
+                auto & top = todo.back();
+                const auto * t = top.node;
+                const bool leaf = ggml_nelements(t) == 0 ||
+                    (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && !t->view_src);
+                if (leaf || top.next > GGML_MAX_SRC) {
+                    if (todo.size() > 1) {
+                        ggml_backend_meta_get_split_state(stc, t, top.sync, 0);
+                    }
+                    todo.pop_back();
+                    continue;
+                }
+                const int i = top.next++;
+                const bool is_view = i == GGML_MAX_SRC;
+                const auto * child = is_view ? (t->op == GGML_OP_NONE ? t->view_src : nullptr) : t->src[i];
+                if (!child || child == t) {
+                    continue;
+                }
+                const bool sync = !is_view || top.sync;
+                auto & cache = ((ggml_backend_meta_buffer_context *) child->buffer->context)->split_state_cache;
+                auto pos = cache.find(std::make_pair(child, sync));
+                if (pos != cache.end() && memcmp(pos->second.second, child, sizeof(pos->second.second)) == 0) {
+                    continue;
+                }
+                todo.push_back({child, 0, sync});
+            }
+        }
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {

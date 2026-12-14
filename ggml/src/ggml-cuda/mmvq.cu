@@ -5,6 +5,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 
@@ -1236,6 +1237,74 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// In an MXFP4 block the scale precedes 16 bytes of nibbles. Use three
+// aligned words per half-block. The starting word is the one containing
+// the byte *before* the data, so that an aligned final 8-byte group never
+// reads beyond its row. Rows start and end on 4-byte boundaries.
+static __device__ __forceinline__ float h100_dot_mx(const block_mxfp4 * block, const block_q8_1 * y, int p) {
+    const uintptr_t off = (uintptr_t) block + 8*p;
+    const uint32_t * w = (const uint32_t *) (off & ~uintptr_t(3));
+    const int shift = 8*((off & 3) + 1);
+    const int2 a = get_int_from_table_16(__funnelshift_rc(w[0], w[1], shift), kvalues_mxfp4);
+    const int2 b = get_int_from_table_16(__funnelshift_rc(w[1], w[2], shift), kvalues_mxfp4);
+    const int * q = ((const int *) y->qs) + 2*p;
+    const float d = ggml_cuda_e8m0_to_fp32(block->e)*0.5f*__low2float(y->ds);
+    int v = ggml_cuda_dp4a(a.x, q[0], 0);
+    v = ggml_cuda_dp4a(a.y, q[4], v);
+    v = ggml_cuda_dp4a(b.x, q[1], v);
+    v = ggml_cuda_dp4a(b.y, q[5], v);
+    return d*v;
+}
+
+// Keep lane ownership, DP4A products and reduction order of mul_mat_vec_q_moe.
+template <int rows, int k_size, bool gate>
+static __global__ void h100_mx_moe(
+        const block_mxfp4 * __restrict__ x, const block_mxfp4 * __restrict__ g,
+        const block_q8_1 * __restrict__ y, const int * __restrict__ ids, float * __restrict__ dst,
+        int m, int y_step, int id_stride, float limit) {
+    const int t = threadIdx.y;
+    const int chan = blockIdx.y;
+    const int expert = ids[t*id_stride + chan];
+    const int row = rows*blockIdx.x;
+    const int p = threadIdx.x & 1;
+    constexpr int step = k_size/32;
+    const int base = (expert*m + row)*step;
+    float accum[rows] = {};
+    float vgate[rows] = {};
+    y += (gate ? t : t*6 + chan)*y_step;
+    dst += (t*6 + chan)*m + row;
+    if (expert < 0) {
+        if (threadIdx.x < rows) {
+            dst[threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+#pragma unroll 2
+    for (int k = threadIdx.x/2; k < step; k += 16) {
+#pragma unroll
+        for (int j = 0; j < rows; ++j) {
+            const int b = base + j*step + k;
+            accum[j] += h100_dot_mx(x + b, y + k, p);
+            if constexpr (gate) {
+                vgate[j] += h100_dot_mx(g + b, y + k, p);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < rows; ++j) {
+        float sum = j == 0 ? warp_reduce_sum<32, true>(accum[j]) : warp_reduce_sum<32>(accum[j]);
+        if constexpr (gate) {
+            const float gv = j == 0 ? warp_reduce_sum<32, true>(vgate[j]) : warp_reduce_sum<32>(vgate[j]);
+            sum = ggml_cuda_op_swiglu_clamp_single(gv, sum, limit);
+        }
+        if (threadIdx.x == j) {
+            dst[j] = sum;
+        }
+    }
+}
+#endif
+
 template <ggml_type type>
 static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1261,6 +1330,66 @@ static void mul_mat_vec_q_moe_launch(
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride);
     };
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        static const int mode = [] {
+            const char * v = getenv("H100_MMVQ");
+            return v ? atoi(v) : 0;
+        }();
+        const bool up = ncols_x == 5120 && (nrows_x == 512 || nrows_x == 640) && fusion.gate &&
+            fusion.glu_op == GGML_GLU_OP_SWIGLU_CLAMP && nchannels_y.z == 1;
+        const bool down = nrows_x == 5120 && (ncols_x == 512 || ncols_x == 640) && !has_fusion && nchannels_y.z == 6;
+        if (mode && (up || down) && nchannels_dst == 6 && ncols_dst <= 8 && !fusion.shared_up &&
+                !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
+                type_dst == GGML_TYPE_F32 && stride_row_x == ncols_x/32 &&
+                stride_channel_x == nrows_x*stride_row_x && stride_col_y == stride_channel_y*nchannels_y.z &&
+                stride_channel_dst == nrows_x && stride_col_dst == 6*nrows_x &&
+                !((uintptr_t(vx) | uintptr_t(fusion.gate)) & 3) &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
+            const int ne = ncols_dst*6*nrows_x;
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (mode == 2) {
+                CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+            }
+            static std::atomic<int> checked {0};
+            const bool check = mode == 2 && capture == cudaStreamCaptureStatusNone && checked++ < 640;
+            float * result = (float *) dst;
+            if (check) {
+                CUDA_CHECK(cudaMalloc(&result, ne*sizeof(float)));
+            }
+            if (up) {
+                h100_mx_moe<1, 5120, true><<<dim3(nrows_x, 6), block_dims, 0, stream>>>(
+                    (const block_mxfp4 *) vx, (const block_mxfp4 *) fusion.gate, (const block_q8_1 *) vy, ids, result,
+                    nrows_x, stride_channel_y, ids_stride, fusion.glu_limit);
+            } else if (ncols_x == 512) {
+                h100_mx_moe<2, 512, false><<<dim3(nrows_x/2, 6), block_dims, 0, stream>>>(
+                    (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
+            } else {
+                const ggml_cuda_kernel_launch_params down_params(dim3(nrows_x/4, 6), block_dims, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, 4, false, GGML_TYPE_F32>, down_params,
+                    vx, vy, ids, fusion, result, ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride);
+            }
+            if (check) {
+                if (up) {
+                    launch(mul_mat_vec_q_moe<type, rows_per_block, true, GGML_TYPE_F32>, (float *) dst);
+                } else {
+                    launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+                }
+                std::vector<float> a(ne), b(ne);
+                CUDA_CHECK(cudaMemcpyAsync(a.data(), dst, ne*sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(b.data(), result, ne*sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaFree(result));
+                GGML_ASSERT(memcmp(a.data(), b.data(), ne*sizeof(float)) == 0);
+                GGML_LOG_INFO("H100MMVQ identical: k=%u m=%u n=%u values=%d\n", ncols_x, nrows_x, ncols_dst, ne);
+            }
+            return;
+        }
+    }
+#endif
 
     switch (type_dst) {
         case GGML_TYPE_F32:

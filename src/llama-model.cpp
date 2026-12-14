@@ -1098,6 +1098,31 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t  ne_s = segments[is].first;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
+            // 4xH100: reserve room on rank 3 for a standalone DSpark.
+            // Each 2304-wide MoE layer has 18 stripes of 128. Distribute
+            // four to each rank, then assign both extra stripes together
+            // across gate/up/down. Over 20 layers this gives 93/93/93/81.
+            // Attention, embeddings, shared experts and other models keep
+            // their normal split. All operations stay block-aligned.
+            static const bool balance_dspark = [] {
+                const char * v = getenv("HUIHUI_BALANCE_DSPARK");
+                return v && atoi(v) == 1;
+            }();
+            if (balance_dspark && ud->model->arch == LLM_ARCH_DEEPSEEK41 &&
+                ud->n_devices == 4 && hparams.n_layer() == 40 &&
+                segments.size() == 1 && nr_s == 1 && ne_s == 2304 && g_s == 128 &&
+                (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
+                tensor_name.find("_exps.weight") != std::string::npos) {
+                const size_t l = tc.il % 20;
+                for (size_t rank = 0; rank < 4; ++rank) {
+                    const bool extra = l == 19 ? (rank == 0 || rank == 3) : (rank < 3 && rank != l % 3);
+                    split_state.ne[rank] = (4 + extra) * g_s;
+                }
+                split_state.nr[is] = nr_s;
+                continue;
+            }
             int64_t low = 0;
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {

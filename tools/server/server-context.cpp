@@ -3884,7 +3884,25 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // The DSpark proposal uses target features, not a CPU copy of
+                // every prompt token. Keep its verification shape stable at the
+                // token limit when recurrent snapshots cover the entire block.
+                static const bool full_block = [] {
+                    const char * v = getenv("H100_DSPARK_BLOCK");
+                    return v && atoi(v) == 1;
+                }();
+                const auto & types = params_base.speculative.types;
+                const bool plain_dspark = std::count(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) == 1 &&
+                    std::all_of(types.begin(), types.end(), [](auto t) {
+                        return t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_NONE;
+                    });
+                int n_draft_max = slot.get_n_draft_max();
+                if (full_block && plain_dspark && slot.can_speculate() && slot.n_remaining() > 0 &&
+                    slot.task->params.sampling.temp == 0 && !slot.use_spec_rejection() && !slot.spec_is_replay &&
+                    !params_base.speculative.has_synth() && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                    common_speculative_n_max(spec.get()) <= (int) llama_n_rs_seq(ctx_tgt)) {
+                    n_draft_max = slot.n_ctx - slot.prompt.n_tokens() - 2;
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3909,7 +3927,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (full_block && plain_dspark) {
+                            slot.spec_prompt.clear();
+                        } else {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4462,6 +4484,15 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    static const bool interactive_cache = [] {
+                        const char * v = getenv("HUIHUI_INTERACTIVE_CACHE");
+                        return v && atoi(v) == 1;
+                    }();
+                    // For short follow-ups take the checkpoint at the cached prefix.
+                    const bool small_append = interactive_cache && slot.prompt.n_tokens() > 0 &&
+                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 64 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4500,7 +4531,7 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && !small_append && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4514,7 +4545,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !small_append) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4562,7 +4593,11 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // Keep interval checkpoints in long text inputs. The regular spacing
+                        // and per-slot checkpoint count limits are still enforced below.
+                        const bool periodic = interactive_cache && !input_tokens.has_mtmd &&
+                            params_base.checkpoint_min_step > 0 && n_tokens_start >= params_base.checkpoint_min_step;
+                        if (!periodic && !is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -4583,6 +4618,8 @@ private:
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
+                            (interactive_cache && params_base.checkpoint_min_step > 0 &&
+                             n_tokens_start == slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step) ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -4934,7 +4971,12 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -4954,17 +4996,21 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    const int remaining = slot.n_remaining();
+                    if (remaining > 0 && (size_t) remaining < spec_i_batch.size()) {
+                        // Verify only the visible prefix. The standard rollback
+                        // below removes all extra positions from both contexts.
+                        std::vector<int> prefix(spec_i_batch.begin(), spec_i_batch.begin() + remaining);
+                        llama_tokens proposal(slot.spec_draft.begin(), slot.spec_draft.begin() + remaining - 1);
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, prefix, proposal);
+                    } else {
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    }
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {

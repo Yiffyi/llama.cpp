@@ -986,6 +986,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
+    bool dspark_argmax = false;
+    int32_t dspark_vocab_size = 0;
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
@@ -1113,11 +1115,14 @@ protected:
         }
 
         // offload draft sampling to the backend
+        const char * fast = getenv("HUIHUI_DSPARK_ARGMAX");
+        dspark_argmax = type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && fast && atoi(fast) == 1;
+        dspark_vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
         backend_chains.assign(n_seq, nullptr);
         if (this->params.backend_sampling && opt.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, dspark_argmax ? llama_sampler_init_greedy() : llama_sampler_init_top_k(10));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -1631,6 +1636,24 @@ public:
 
                 if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
                     break;
+                }
+
+                if (dspark_argmax) {
+                    llama_token id = LLAMA_TOKEN_NULL;
+                    if (backend_chains[seq_id]) {
+                        id = llama_get_sampled_token_ith(ctx_dft, idx);
+                    } else {
+                        const float * logits = llama_get_logits_ith(ctx_dft, idx);
+                        if (logits != nullptr) {
+                            id = std::max_element(logits, logits + dspark_vocab_size) - logits;
+                        }
+                    }
+                    if (id < 0 || id >= dspark_vocab_size) {
+                        SPC_WRN("invalid DSpark proposal for sequence %d, skipping remainder\n", (int) seq_id);
+                        break;
+                    }
+                    result.push_back(id);
+                    continue;
                 }
 
                 common_sampler_sample(smpl, ctx_dft, idx, true);

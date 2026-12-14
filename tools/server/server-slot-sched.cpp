@@ -5,6 +5,16 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdlib>
+
+static bool h100_branch_cache() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("HUIHUI_BRANCH_CACHE");
+        return v && std::atoi(v) == 1;
+    }();
+    return enabled;
+}
+
 
 //
 // server_prompt
@@ -196,7 +206,8 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        // Prefer a longer matching prefix even if a short live session is almost entirely shared.
+        if ((h100_branch_cache() || f_keep_best < f_keep_cur) && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -447,6 +458,14 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // cache prompts only for the tasks that reuse them
     if (prompt_cache == nullptr || task.is_stateless()) {
         return { ret->id, false };
+    }
+
+    // A large shared system message can hide independent histories even when
+    // the retained fraction exceeds 50%. Save a material tail before branching.
+    if (h100_branch_cache() && task.type == SERVER_TASK_TYPE_COMPLETION &&
+            task.params.cache_prompt && !task.tokens.has_mtmd && !task.is_child() && !task.is_parent()) {
+        const auto & live = ret->prompt->tokens;
+        update_cache = update_cache || live.size() > live.get_common_prefix(task.tokens) + 128;
     }
 
     // the checks above only tell if the outgoing state is worth saving

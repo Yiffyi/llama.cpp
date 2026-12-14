@@ -260,6 +260,15 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            if (cc == GGML_CUDA_CC_HOPPER && src0->type == GGML_TYPE_MXFP4 && ne02 == 384) {
+                static const int width = [] {
+                    const char * v = getenv("H100_MOE_J");
+                    return v ? atoi(v) : 0;
+                }();
+                if (width == 8 || width == 16 || width == 32) {
+                    ncols_opt = std::min<int64_t>(width, ne12);
+                }
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);

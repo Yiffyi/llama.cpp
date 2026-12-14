@@ -1866,7 +1866,7 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
 }
 
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
-static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_match_hc_weights(ggml_cgraph * cgraph, int i, ggml_cuda_hc_args & out) {
     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
     int idxs[4];
 
@@ -1914,9 +1914,49 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
         return 0;
     }
 
-    ggml_cuda_op_dsv4_hc_weights(*cuda_ctx, x, scale_in, base, dst);
+    out = { x, scale_in, base, dst };
     return idxs[3] - i;
 }
+
+static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_hc_args post, pre;
+    const int skip = ggml_cuda_match_hc_weights(cgraph, i, post);
+    if (!skip) {
+        return 0;
+    }
+
+    static const bool batch_hc = [] {
+        const char * v = getenv("H100_HC");
+        return v && atoi(v) > 0;
+    }();
+    if (batch_hc && post.x->ne[0] == 4 && post.x->ne[1] <= 8) {
+        auto next = [&](int j) {
+            while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                ++j;
+            }
+            return j;
+        };
+        const int j = next(i + skip + 1);
+        if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_COMB) {
+            const int k = next(j + 1);
+            const int n = ggml_cuda_match_hc_weights(cgraph, k, pre);
+            if (n) {
+                const int m = next(k + n + 1);
+                ggml_tensor * collapse = m < cgraph->n_nodes && cgraph->nodes[m]->op == GGML_OP_DSV4_HC_PRE ?
+                    cgraph->nodes[m] : nullptr;
+                if (ggml_cuda_h100_hc(*cuda_ctx, post, cgraph->nodes[j], pre, collapse)) {
+                    return (collapse ? m : k + n) - i;
+                }
+            }
+        }
+    }
+    ggml_cuda_op_dsv4_hc_weights(*cuda_ctx, post.x, post.scale, post.base, post.dst);
+    return skip;
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-markov.cuh"
+#endif
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2388,7 +2428,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         fusion_data.x_bias = bias_tensor;
 
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
-            ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (!ggml_cuda_h100_markov(*cuda_ctx, src0, src1, ids, bias_node, fusion_data))
+#endif
+            {
+                ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+            }
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;

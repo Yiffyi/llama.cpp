@@ -1,6 +1,11 @@
+#include <atomic>
 #include "ggml.h"
 #include "mmf.cuh"
 #include "mmid.cuh"
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-router.cuh"
+#endif
 
 static __forceinline__ int mmf_get_rows_per_block(const int cc) {
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
@@ -106,6 +111,43 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            static const int router = [] {
+                const char * v = getenv("H100_ROUTER");
+                return v ? atoi(v) : 0;
+            }();
+            if (router && cc == GGML_CUDA_CC_HOPPER && !ids && ne00 == 5120 && ne01 == 384 &&
+                    ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne11 >= 2 && ne11 <= 8 &&
+                    (s01 | s11) % 4 == 0 && (s01 | s11 | s1) < (1 << 22) &&
+                    ((uintptr_t(src0_d) | uintptr_t(src1_d)) & 15) == 0) {
+                ggml_cuda_pool_alloc<float> tmp(ctx.pool(), 8*8*384);
+                h100_router_mma<<<dim3(24, 8), 32, 0, ctx.stream()>>>(src0_d, src1_d, tmp.get(), ne11, s01, s11);
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                if (router == 2) {
+                    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+                }
+                static std::atomic<int> checked { 0 };
+                if (router == 2 && capture == cudaStreamCaptureStatusNone && checked++ < 640) {
+                    // Validation runs only: execute the generic kernel on exactly the same inputs.
+                    ggml_cuda_pool_alloc<float> test(ctx.pool(), ggml_nelements(dst));
+                    GGML_ASSERT(ggml_is_contiguous(dst));
+                    h100_router_reduce<<<dim3(3, ne11), 128, 0, ctx.stream()>>>(tmp.get(), test.get(), s1);
+                    mul_mat_f_switch_rows_per_block<float>(
+                        rows_per_block, src0_d, src1_d, ids_d, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                        ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                        ne03, ne3, s03, s13, s3, ctx.stream(), ids_info_ptr);
+                    std::vector<float> a(ggml_nelements(dst)), b(a.size());
+                    CUDA_CHECK(cudaMemcpyAsync(a.data(), dst_d, ggml_nbytes(dst), cudaMemcpyDeviceToHost, ctx.stream()));
+                    CUDA_CHECK(cudaMemcpyAsync(b.data(), test.get(), ggml_nbytes(dst), cudaMemcpyDeviceToHost, ctx.stream()));
+                    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+                    GGML_ASSERT(memcmp(a.data(), b.data(), ggml_nbytes(dst)) == 0);
+                    GGML_LOG_INFO("H100ROUTER identical: %zu values\n", a.size());
+                } else {
+                    h100_router_reduce<<<dim3(3, ne11), 128, 0, ctx.stream()>>>(tmp.get(), dst_d, s1);
+                }
+                return;
+            }
+#endif
             constexpr int vals_per_T = 1;
             mul_mat_f_switch_rows_per_block<float>(
                 rows_per_block, src0_d, src1_d, ids_d, dst_d, ne00/vals_per_T, ne01, ncols_dst, s01/vals_per_T, stride_col_y/vals_per_T, stride_col_dst,

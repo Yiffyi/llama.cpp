@@ -1,3 +1,4 @@
+#include "../h100-legacy.h"
 #include "ops.h"
 
 #include "ggml-cpu.h"
@@ -5413,6 +5414,35 @@ void ggml_compute_forward_cont(
 
 // ggml_compute_forward_get_rows
 
+// Decode the original 33-byte blocks without touching the mapped weights.
+// Populate with the registered decoder so all scale / code pairs round identically.
+struct huihui_mxfp8_lut {
+    alignas(64) float values[256][256];
+
+    huihui_mxfp8_lut() {
+        const auto decode = ggml_get_type_traits(GGML_TYPE_HUIHUI_MXFP8)->to_float;
+        uint8_t b[33];
+        for (int scale = 0; scale < 256; ++scale) {
+            b[0] = scale;
+            for (int base = 0; base < 256; base += 32) {
+                for (int j = 0; j < 32; ++j) {
+                    b[j + 1] = base + j;
+                }
+                decode(b, &values[scale][base], 32);
+            }
+        }
+    }
+
+    void row(const uint8_t * src, float * dst, int64_t n) const {
+        for (int64_t i = 0; i < n; i += 32, src += 33) {
+            const float * v = values[src[0]];
+            for (int j = 0; j < 32; ++j) {
+                dst[i + j] = v[src[j + 1]];
+            }
+        }
+    }
+};
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -5451,9 +5481,18 @@ static void ggml_compute_forward_get_rows_q(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
-        dequantize_row_q(
-                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
+        const uint8_t * in = (const uint8_t *) src0->data + i01*nb01 + i11*nb02 + i12*nb03;
+        float * out = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+        static const bool use_lut = [] {
+            const char * v = getenv("H100_ENGRAM_LUT");
+            return v && atoi(v) == 1;
+        }();
+        if (type == GGML_TYPE_HUIHUI_MXFP8 && use_lut) {
+            static const huihui_mxfp8_lut lut;
+            lut.row(in, out, nc);
+        } else {
+            dequantize_row_q(in, out, nc);
+        }
     }
 }
 
@@ -5586,6 +5625,10 @@ void ggml_compute_forward_get_rows(
 
     const ggml_tensor * src0 = dst->src[0];
 
+    if (src0->type == GGML_TYPE_HUIHUI_MXFP8) {
+        ggml_compute_forward_get_rows_q(params, dst);
+        return;
+    }
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
@@ -12434,6 +12477,59 @@ void ggml_compute_forward_map_custom3(
 // internal ops (custom ops without a function, see ggml_custom_4d)
 
 // dst = a*x + y
+static void ggml_compute_forward_dsv41_gather(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const auto * raw  = dst->src[0];
+    const auto * comp = dst->src[1];
+    const auto * sel  = dst->src[2];
+    GGML_ASSERT(raw->type == GGML_TYPE_F16 && comp->type == GGML_TYPE_F16 && sel->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_is_contiguous(sel));
+    GGML_ASSERT(raw->ne[0] == dst->ne[0] && comp->ne[0] >= dst->ne[0]);
+    GGML_ASSERT(dst->ne[2] == raw->ne[2] + sel->ne[0] && dst->ne[3] == sel->ne[1]);
+    for (int64_t i = params->ith; i < ggml_nrows(dst); i += params->nth) {
+        const int64_t r = i % dst->ne[2];
+        const bool window = r < raw->ne[2];
+        const auto * src = window ? raw : comp;
+        const int64_t row = window ? r : ((const int32_t *) sel->data)[(i / dst->ne[2])*sel->ne[0] + r - raw->ne[2]];
+        GGML_ASSERT(row >= 0 && row < src->ne[2]);
+        memcpy((char *) dst->data + i*dst->nb[2], (const char *) src->data + row*src->nb[2], dst->nb[2]);
+    }
+}
+
+static void ggml_compute_forward_dsv41_pin8(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    GGML_ASSERT(src && src->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(src) == ggml_nrows(dst) && ggml_is_contiguous(dst) && ggml_is_contiguous(src));
+    const int32_t * visible = (const int32_t *) src->data;
+    for (int64_t i = params->ith; i < ggml_nrows(dst); i += params->nth) {
+        float * out = (float *) dst->data + i*dst->ne[0];
+        std::fill_n(out, dst->ne[0], 0.0f);
+        if (visible[i] > 0) {
+            GGML_ASSERT((visible[i]-1)/8 < dst->ne[0]);
+            out[(visible[i]-1)/8] = 1e30f;
+        }
+    }
+}
+
+static void ggml_compute_forward_dsv41_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    GGML_ASSERT(src && src->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(ggml_nelements(src) == ggml_nrows(dst) && ggml_is_contiguous(dst) && ggml_is_contiguous(src));
+    const int32_t * visible = (const int32_t *) src->data;
+    const int64_t width = dst->ne[0];
+    for (int64_t row = params->ith; row < ggml_nrows(dst); row += params->nth) {
+        ggml_fp16_t * out = (ggml_fp16_t *) dst->data + row*width;
+        const int64_t end = std::max<int64_t>(0, std::min<int64_t>(visible[row], width));
+        std::fill(out, out + end, ggml_fp32_to_fp16(0.0f));
+        std::fill(out + end, out + width, ggml_fp32_to_fp16(-INFINITY));
+    }
+}
+
 static void ggml_compute_forward_internal_saxpy(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12465,6 +12561,9 @@ static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
+    { "ggml_internal_dsv41_gather", ggml_compute_forward_dsv41_gather },
+    { "ggml_internal_dsv41_pin8", ggml_compute_forward_dsv41_pin8     },
+    { "ggml_internal_dsv41_mask", ggml_compute_forward_dsv41_mask     },
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };

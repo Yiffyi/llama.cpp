@@ -638,7 +638,27 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
 
 }
 
+#include "h100-legacy.h"
+
+static void huihui_mxfp8_rows(const void * GGML_RESTRICT src, float * GGML_RESTRICT dst, int64_t n) {
+    const uint8_t * b = src;
+    assert(n % 32 == 0);
+    for (int64_t i = 0; i < n; i += 32, b += 33) {
+        const float d = b[0] == 0xff ? NAN : GGML_E8M0_TO_FP32(b[0]);
+        for (int j = 0; j < 32; ++j) {
+            dst[i + j] = ggml_f8_e4m3_to_fp32(b[j+1]) * d;
+        }
+    }
+}
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_HUIHUI_MXFP8] = {
+        .type_name = "mxfp8_legacy",
+        .blck_size = 32,
+        .type_size = 33,
+        .is_quantized = true,
+        .to_float = huihui_mxfp8_rows,
+    },
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
         .blck_size                = 1,

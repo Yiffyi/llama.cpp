@@ -8,6 +8,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -131,6 +132,103 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
+    // Leave the first candidates in vocabulary order and retain every element
+    // that could enter the standard top-k heap. At most one candidate can be
+    // removed per suppression. No RNG or sampler parameters are changed.
+    bool h100_filter_top_k(const llama_vocab * vocab, const float * logits, int n) {
+        static const int mode = [] {
+            const char * v = getenv("H100_PREFILTER_TOP_K");
+            return v ? atoi(v) : 0;
+        }();
+        const auto & p = params;
+        if (!mode || n < 32768 || grmr || rbudget || p.backend_sampling || p.n_probs || p.mirostat ||
+                !(p.temp > 0) || p.dry_multiplier != 0 || p.penalty_repeat != 1 || p.penalty_freq != 0 ||
+                p.penalty_present != 0 || p.top_n_sigma > 0 || p.top_k <= 0 || p.top_k > 128) {
+            return false;
+        }
+        static const auto standard = common_params_sampling{}.samplers;
+        if (p.samplers != standard) {
+            return false;
+        }
+        int32_t n_suppressed = 0;
+        llama_vocab_get_suppress_tokens(vocab, &n_suppressed);
+        for (const auto & bias : p.logit_bias) {
+            if (bias.bias != -INFINITY) {
+                return false;
+            }
+        }
+
+        constexpr int prefix = 2048;
+        const size_t k = (size_t) p.top_k + n_suppressed + p.logit_bias.size();
+        if (k >= prefix) {
+            return false;
+        }
+        std::array<float, prefix> vals;
+        for (int i = 0; i < prefix; ++i) {
+            if (!std::isfinite(logits[i])) {
+                return false;
+            }
+            vals[i] = logits[i];
+        }
+        std::nth_element(vals.begin(), vals.begin() + k-1, vals.end(), std::greater<float>());
+        const float lo = vals[k-1];
+        cur.resize(prefix);
+        for (int i = 0; i < prefix; ++i) {
+            cur[i] = {i, logits[i], 0.0f};
+        }
+        int i = prefix;
+        for (; i + 8 <= n; i += 8) {
+            // A branch per group lets the compiler use SIMD for cold ranges.
+            unsigned any = 0;
+            for (int j = 0; j < 8; ++j) {
+                any |= !(logits[i+j] < lo);
+            }
+            if (any) {
+                for (int j = 0; j < 8; ++j) {
+                    const float v = logits[i+j];
+                    if (!std::isfinite(v)) {
+                        return false;
+                    }
+                    if (v >= lo) {
+                        cur.push_back({i+j, v, 0.0f});
+                    }
+                }
+            }
+        }
+        for (; i < n; ++i) {
+            if (!std::isfinite(logits[i])) {
+                return false;
+            }
+            cur.push_back({i, logits[i], 0.0f});
+        }
+
+        // For test builds, clone the live chain and require identical sorted
+        // candidates, probabilities and sampled token on the full vocabulary.
+        static thread_local int checked = 0;
+        if (mode > 1 && checked++ < mode) {
+            std::vector<llama_token_data> full(n);
+            for (int j = 0; j < n; ++j) {
+                full[j] = {j, logits[j], 0.0f};
+            }
+            auto small = cur;
+            llama_token_data_array a = { full.data(), full.size(), -1, false };
+            llama_token_data_array b = { small.data(), small.size(), -1, false };
+            auto * orig = llama_sampler_clone(chain);
+            auto * fast = llama_sampler_clone(chain);
+            llama_sampler_apply(orig, &a);
+            llama_sampler_apply(fast, &b);
+            GGML_ASSERT(a.size == b.size && a.selected == b.selected);
+            for (size_t j = 0; j < a.size; ++j) {
+                GGML_ASSERT(a.data[j].id == b.data[j].id && a.data[j].p == b.data[j].p &&
+                            a.data[j].logit == b.data[j].logit);
+            }
+            llama_sampler_free(orig);
+            llama_sampler_free(fast);
+            fprintf(stderr, "H100TOPK identical candidates=%zu full=%d\n", cur.size(), n);
+        }
+        return true;
+    }
+
     void set_logits(struct llama_context * ctx, int idx) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
@@ -156,9 +254,11 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            if (!h100_filter_top_k(vocab, logits, n_vocab)) {
+                cur.resize(n_vocab);
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 
@@ -695,6 +795,61 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+// Only for target verification with an unmodified maximum. The caller
+// still accepts each verified token and stops at the first mismatch.
+static bool h100_simple_greedy(const common_sampler & smpl) {
+    static const bool active = [] {
+        const char * v = getenv("H100_GREEDY_VERIFY");
+        return v && atoi(v) == 1;
+    }();
+    const auto & p = smpl.params;
+    if (!active || smpl.grmr || smpl.rbudget || p.backend_sampling || p.n_probs || p.mirostat ||
+        p.temp != 0 || p.dynatemp_range != 0 || p.xtc_probability != 0 || p.typ_p != 1 ||
+        p.dry_multiplier != 0 || p.penalty_repeat != 1 || p.penalty_freq != 0 || p.penalty_present != 0 ||
+        p.top_n_sigma > 0 || !(p.top_p > 0 && p.top_p <= 1) || !(p.min_p >= 0 && p.min_p <= 1)) {
+        return false;
+    }
+    static const auto default_samplers = common_params_sampling{}.samplers;
+    if (p.samplers != default_samplers) {
+        return false;
+    }
+    for (const auto & bias : p.logit_bias) {
+        if (bias.bias != -INFINITY) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static llama_token h100_unique_max(const float * logits, int n) {
+    if (!logits || n < 8 || n % 8 != 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+    float best[8] = {};
+    int seen_nan[8] = {};
+    std::fill_n(best, 8, -INFINITY);
+    for (int i = 0; i < n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            const float v = logits[i+j];
+            best[j] = std::max(best[j], v);
+            seen_nan[j] |= std::isnan(v);
+        }
+    }
+    const float hi = *std::max_element(best, best+8);
+    if (!std::isfinite(hi) || *std::max_element(seen_nan, seen_nan+8)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    int matches = 0;
+    int index = 0;
+    for (int i = 0; i < n; ++i) {
+        if (logits[i] == hi) {
+            ++matches;
+            index |= i;
+        }
+    }
+    return matches == 1 ? index : LLAMA_TOKEN_NULL;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
@@ -703,9 +858,45 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
+    const bool simple = h100_simple_greedy(*gsmpl);
+    static const int limit = [] {
+        const char * v = getenv("H100_VALIDATE_GREEDY");
+        return v ? atoi(v) : 0;
+    }();
+    static thread_local int checked = 0;
+    const auto verify = [&](int idx) -> llama_token {
+        if (simple) {
+            llama_synchronize(ctx);
+            const int n = llama_vocab_n_tokens(vocab);
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            const llama_token best = h100_unique_max(logits, n);
+            if (best != LLAMA_TOKEN_NULL) {
+                int32_t count = 0;
+                const auto * suppress = llama_vocab_get_suppress_tokens(vocab, &count);
+                bool masked = false;
+                for (int32_t j = 0; j < count; ++j) {
+                    masked |= suppress[j] == best;
+                }
+                for (const auto & bias : gsmpl->params.logit_bias) {
+                    masked |= bias.token == best;
+                }
+                if (!masked) {
+                    if (checked < limit) {
+                        ++checked;
+                        const auto regular = common_sampler_sample(gsmpl, ctx, idx, grammar_first);
+                        GGML_ASSERT(best == regular);
+                        fprintf(stderr, "H100CHECK verified-greedy\n");
+                    }
+                    return best;
+                }
+            }
+        }
+        return common_sampler_sample(gsmpl, ctx, idx, grammar_first);
+    };
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = verify(idxs[i]);
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -719,7 +910,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const llama_token id = verify(idxs[i]);
 
         common_sampler_accept(gsmpl, id, true);
 

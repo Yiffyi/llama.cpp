@@ -3,6 +3,96 @@
 
 #include <algorithm>
 
+// Each warp copies one or more 512-byte segments from a raw or compressed cache row.
+static __global__ void dsv41_gather_f16(
+        const char * raw, const char * comp, const int32_t * sel, uint4 * dst,
+        int raw_stride, int comp_stride, int n_raw, int n_sel, int row_vec) {
+    const int col = threadIdx.x;
+    const int r   = blockIdx.x;
+    const int tok = blockIdx.y;
+    const char * src = r < n_raw ? raw + (int64_t) r*raw_stride :
+            comp + (int64_t) sel[tok*n_sel + r - n_raw]*comp_stride;
+    const auto * in  = reinterpret_cast<const uint4 *>(src);
+    const int offset = (tok*gridDim.x + r)*row_vec;
+    for (int c = col; c < row_vec; c += blockDim.x) {
+        dst[offset + c] = in[c];
+    }
+}
+
+static bool ggml_cuda_dsv41_gather_supported(const ggml_tensor * op) {
+    const auto * raw  = op->src[0];
+    const auto * comp = op->src[1];
+    const auto * sel  = op->src[2];
+    return raw && comp && sel && raw->type == GGML_TYPE_F16 && comp->type == GGML_TYPE_F16 &&
+        sel->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16 &&
+        raw->ne[0] == op->ne[0] && comp->ne[0] >= op->ne[0] && op->ne[0] % 8 == 0 &&
+        raw->ne[1] == 1 && comp->ne[1] == 1 && op->ne[1] == 1 && raw->ne[3] == 1 && comp->ne[3] == 1 &&
+        raw->nb[0] == 2 && comp->nb[0] == 2 && raw->nb[2] % 16 == 0 && comp->nb[2] % 16 == 0 &&
+        op->ne[2] == raw->ne[2] + sel->ne[0] && op->ne[3] == sel->ne[1] && op->ne[3] <= 32 &&
+        ggml_is_contiguous(op) && ggml_is_contiguous(sel);
+}
+
+static void ggml_cuda_dsv41_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto * raw  = dst->src[0];
+    const auto * comp = dst->src[1];
+    const auto * sel  = dst->src[2];
+    const dim3 grid(dst->ne[2], dst->ne[3]);
+    dsv41_gather_f16<<<grid, 64, 0, ctx.stream()>>>(
+            (const char *) raw->data, (const char *) comp->data, (const int32_t *) sel->data, (uint4 *) dst->data,
+            raw->nb[2], comp->nb[2], raw->ne[2], sel->ne[0], dst->ne[0] / 8);
+}
+
+// A single finite bonus for the candidate block that contains the newest visible slot.
+static __global__ void dsv41_pin8(const int32_t * visible, float * dst, int width) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int nv = visible[blockIdx.y];
+    if (c < width) {
+        dst[(int64_t) blockIdx.y*width + c] = nv > 0 && c == (nv - 1)/8 ? 1e30f : 0.0f;
+    }
+}
+
+static bool ggml_cuda_dsv41_pin8_supported(const ggml_tensor * op) {
+    const auto * src = op->src[0];
+    return src && src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(op) && ggml_is_contiguous(src) && ggml_nelements(src) == ggml_nrows(op) &&
+        op->ne[0] <= INT32_MAX && ggml_nrows(op) <= 65535;
+}
+
+static void ggml_cuda_dsv41_pin8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const dim3 grid((dst->ne[0] + 255)/256, ggml_nrows(dst));
+    dsv41_pin8<<<grid, 256, 0, ctx.stream()>>>((const int32_t *) dst->src[0]->data, (float *) dst->data, dst->ne[0]);
+}
+
+// Exact FP16 bit patterns, in stream-major order like dsv4_set_kq_mask on the host.
+static __global__ void dsv41_mask_f16(const int32_t * visible, uint16_t * dst, int width) {
+    const int row = blockIdx.y;
+    const int col = (blockIdx.x*blockDim.x + threadIdx.x)*4;
+    if (col >= width) {
+        return;
+    }
+    const int end = visible[row];
+    ushort4 value;
+    value.x = col + 0 < end ? 0 : 0xfc00;
+    value.y = col + 1 < end ? 0 : 0xfc00;
+    value.z = col + 2 < end ? 0 : 0xfc00;
+    value.w = col + 3 < end ? 0 : 0xfc00;
+    *reinterpret_cast<ushort4 *>(dst + (int64_t) row*width + col) = value;
+}
+
+static bool ggml_cuda_dsv41_mask_supported(const ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0];
+    return src && src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16 &&
+        ggml_is_contiguous(op) && ggml_is_contiguous(src) && ggml_nelements(src) == ggml_nrows(op) &&
+        op->ne[0] % 4 == 0 && op->ne[0] <= INT32_MAX && ggml_nrows(op) <= 65535;
+}
+
+static void ggml_cuda_dsv41_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int threads = 256;
+    const dim3 grid((dst->ne[0] + 4*threads - 1)/(4*threads), ggml_nrows(dst));
+    dsv41_mask_f16<<<grid, threads, 0, ctx.stream()>>>((const int32_t *) dst->src[0]->data,
+            (uint16_t *) dst->data, dst->ne[0]);
+}
+
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
 // dst = a*x + y
@@ -661,6 +751,9 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "ggml_internal_dsv41_gather", ggml_cuda_dsv41_gather_supported,          ggml_cuda_dsv41_gather          },
+    { "ggml_internal_dsv41_pin8",   ggml_cuda_dsv41_pin8_supported,            ggml_cuda_dsv41_pin8            },
+    { "ggml_internal_dsv41_mask",   ggml_cuda_dsv41_mask_supported,            ggml_cuda_dsv41_mask            },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS

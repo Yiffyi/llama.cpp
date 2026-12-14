@@ -810,6 +810,8 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    sched_inject.reset();
+    gf_inject_active = nullptr;
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -840,6 +842,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gf_inject_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1095,6 +1098,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        gf_inject_active = nullptr;
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1873,6 +1877,8 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    static const bool timing = getenv("H100_TIMING") != nullptr;
+    const int64_t ht0 = timing ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1886,7 +1892,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    const bool reuse = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+    if (reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -1923,6 +1930,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+    const int64_t ht1 = timing ? ggml_time_us() : 0;
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -1933,7 +1941,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t ht2 = timing ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (timing) {
+        const int64_t ht3 = ggml_time_us();
+        fprintf(stderr, "H100TIME ctx %s %lld %d %lld %lld %lld %lld\n",
+            model.arch == LLM_ARCH_DEEPSEEK41 ? "tgt" : "dft", (long long) ubatch.n_tokens, (int) reuse,
+            (long long) (ht1-ht0), (long long) (ht2-ht1), (long long) (ht3-ht2), (long long) ht3);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2454,6 +2469,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
         }
+
+        // Injection and proposal always alternate. They have separate graph
+        // arenas, but a shared scheduler invalidates both allocations on each
+        // switch. Keep the same backend streams, with two independent allocators.
+        static const bool split_draft = [] {
+            const char * v = getenv("H100_DRAFT_SCHED");
+            return v && atoi(v) == 1;
+        }();
+        struct scheduler_scope {
+            llama_context * ctx;
+            void swap() {
+                if (ctx) {
+                    ctx->sched.swap(ctx->sched_inject);
+                    std::swap(ctx->gf_res_prev_active, ctx->gf_inject_active);
+                }
+            }
+            ~scheduler_scope() { swap(); }
+        };
+        const bool inject = split_draft && cparams.ctx_other && model.arch == LLM_ARCH_DFLASH &&
+                n_outputs == 0 && (ubatch.embd || ubatch.embd_row) && !cparams.pipeline_parallel;
+        if (inject && !sched_inject) {
+            sched_inject.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
+                    backend_ptrs.size(), sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
+            GGML_ASSERT(sched_inject);
+            ggml_backend_sched_set_copy_callback(sched_inject.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(sched_inject.get(), sched_graph_realloc, this);
+        }
+        scheduler_scope scope { inject ? this : nullptr };
+        scope.swap();
 
         ggml_status status;
 
@@ -3107,6 +3151,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    gf_inject_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4424,6 +4469,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            gf_inject_active = nullptr;
             res->reset();
 
             auto * gf = model.build_graph(gparams);

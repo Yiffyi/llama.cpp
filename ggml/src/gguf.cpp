@@ -1,3 +1,4 @@
+#include "h100-legacy.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
@@ -344,6 +345,10 @@ struct gguf_reader {
             return false;
         }
         return read_raw(dst, size) == size;
+    }
+
+    uint64_t size_bytes() const {
+        return data_offset - start_offset + nbytes_remain;
     }
 
     uint64_t tell() const {
@@ -729,6 +734,19 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
             info.t.type = ggml_type(type);
+            // Match the one-table split exactly. Size distinguishes block scales
+            // (264 bytes/row) from the new plain F8_E4M3 format (256 bytes/row).
+            if (type == GGML_TYPE_F8_E4M3 && n_tensors == 1 &&
+                    strcmp(info.t.name, "per_layer_token_embd.weight") == 0 &&
+                    info.t.ne[0] == 256 && info.t.ne[1] == 768022850 && info.t.ne[2] == 1 && info.t.ne[3] == 1 &&
+                    gr.size_bytes() == 192ull + 264ull * 768022850ull) {
+                info.t.type = GGML_TYPE_HUIHUI_MXFP8;
+                GGML_LOG_INFO("Huihui V4.1: using legacy block-scaled MXFP8 Engram, 264 bytes per row\n");
+            }
+            if (type == GGML_TYPE_HUIHUI_MXFP8) {
+                GGML_LOG_ERROR("private MXFP8 type tag is not a supported GGUF id\n");
+                return nullptr;
+            }
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 

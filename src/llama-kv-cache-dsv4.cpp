@@ -660,7 +660,20 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
     // Keep the mask (and with it the compressed-attention branch) present even
     // before the first block is visible, so the graph topology never changes.
     // Padded slots are masked out; comp cache buffers are zero-initialized.
-    plan.n_kv = std::max<int64_t>(GGML_PAD(plan.n_kv, 256u), 256);
+    // Keep compressed masks stable for several prefill ubatches. Decoding
+    // keeps the original small buckets, and padded columns remain invisible.
+    static const uint32_t pp_bucket = []() -> uint32_t {
+        const char * env = getenv("H100_KV_PAD");
+        const int n = env ? atoi(env) : 0;
+        return n >= 256 && n <= 32768 && !(n & (n-1)) ? n : 256;
+    }();
+    static const uint32_t tg_bucket = []() -> uint32_t {
+        const char * env = getenv("H100_KV_PAD_TG");
+        const int n = env ? atoi(env) : 0;
+        return n >= 256 && n <= 8192 && !(n & (n-1)) ? n : 256;
+    }();
+    const int64_t pad = ubatch.n_tokens >= 128 ? pp_bucket : tg_bucket;
+    plan.n_kv = std::min<int64_t>(kv_size, std::max<int64_t>(GGML_PAD(plan.n_kv, pad), pad));
 
     std::sort(persist_rows.begin(), persist_rows.end(),
             [](const persist_row & a, const persist_row & b) {
@@ -2020,6 +2033,15 @@ bool llama_kv_cache_dsv4_raw_context::apply() {
     if (!ubatches_write.empty()) {
         kv_swa->apply_ubatch(sinfos_write[i_next], ubatches_write[i_next]);
         n_kv = kv_swa->get_n_kv(sinfos_read[i_next]);
+        // The entire window is addressable and the raw input mask still
+        // marks all unoccupied cells as invisible.
+        static const bool raw_full = [] {
+            const char * v = getenv("H100_SWA_FULL");
+            return v && atoi(v) == 1;
+        }();
+        if (raw_full) {
+            n_kv = kv_swa->get_size();
+        }
     }
 
     return res;

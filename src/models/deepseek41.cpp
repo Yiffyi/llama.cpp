@@ -367,12 +367,19 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
         // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
         std::vector<std::vector<int32_t>> ids(engram_ids.size());
+        static const bool resident = [] {
+            const char * v = getenv("H100_ENGRAM_RESIDENT");
+            return v && atoi(v) == 1;
+        }();
+        const bool prefetch = !resident && model.can_prefetch.count(model.per_layer_tok_embd);
         std::vector<int32_t> all;
         for (size_t e = 0; e < engram_ids.size(); ++e) {
             model.engram_hash((int) e, *ubatch, prev, ids[e]);
-            all.insert(all.end(), ids[e].begin(), ids[e].end());
+            if (prefetch) {
+                all.insert(all.end(), ids[e].begin(), ids[e].end());
+            }
         }
-        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
+        if (prefetch) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
         for (size_t e = 0; e < engram_ids.size(); ++e) {
@@ -844,46 +851,60 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 cb(sel, "comp_top_k_sorted", il);
             }
 
-            // built once per (storage, top-k) pair
-            ggml_tensor *& comp_k = gather_k_of[{rd, topk_src}];
-            if (!comp_k) {
-                if (n_stream == 1) {
-                    ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
-                    comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
-                } else {
-                    ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, n_stream, comp_all->nb[2], comp_all->nb[3], 0);
-                    comp_k = ggml_get_rows(ctx0, src_rows, sel);
-                }
-                comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
-                if (k_rot) {
-                    // quantized K cache: the window is stored rotated, the compressed rows are not
-                    comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
-                }
-                if (comp_k->type != raw_k->type) {
-                    comp_k = ggml_cast(ctx0, comp_k, raw_k->type); // exact: rows are raw_k->type values
-                }
-                cb(comp_k, "comp_k_sel", il);
-            }
-
-            if (n_stream == 1 && nt > 1) {
-                if (ggml_is_quantized(raw_k->type)) {
-                    // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
-                    ggml_tensor * rep = nullptr;
-                    ggml_tensor * pw  = raw_k;
-                    for (int64_t n = nt; n > 0; n >>= 1) {
-                        if (n & 1) {
-                            rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
-                        }
-                        if (n > 1) {
-                            pw = ggml_concat(ctx0, pw, pw, 3);
-                        }
+            static const bool fused_gather = [] {
+                const char * v = getenv("H100_GATHER_KV");
+                return v && atoi(v) == 1;
+            }();
+            ggml_tensor * k_all;
+            if (fused_gather && n_stream == 1 && !k_rot && raw_k->type == GGML_TYPE_F16 && comp_all->type == GGML_TYPE_F16) {
+                // Copy the window and gather selected cache rows directly in FA layout.
+                // Top-k order, raw window padding, masks and storage precision are unchanged.
+                ggml_tensor * args[] = { raw_k, comp_all, sel };
+                k_all = ggml_custom_4d(ctx0, GGML_TYPE_F16, n_embd_head, 1, n_raw + k_sel, nt, args, 3,
+                        nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_gather"));
+                cb(k_all, "comp_k_select_window", il);
+            } else {
+                // built once per (storage, top-k) pair
+                ggml_tensor *& comp_k = gather_k_of[{rd, topk_src}];
+                if (!comp_k) {
+                    if (n_stream == 1) {
+                        ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
+                        comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
+                    } else {
+                        ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, n_stream, comp_all->nb[2], comp_all->nb[3], 0);
+                        comp_k = ggml_get_rows(ctx0, src_rows, sel);
                     }
-                    raw_k = rep;
-                } else {
-                    raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
+                    comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (get_rows dequantizes)
+                    if (k_rot) {
+                        // quantized K cache: the window is stored rotated, the compressed rows are not
+                        comp_k = llama_mul_mat_hadamard(ctx0, comp_k, k_rot);
+                    }
+                    if (comp_k->type != raw_k->type) {
+                        comp_k = ggml_cast(ctx0, comp_k, raw_k->type); // exact: rows are raw_k->type values
+                    }
+                    cb(comp_k, "comp_k_sel", il);
                 }
+
+                if (n_stream == 1 && nt > 1) {
+                    if (ggml_is_quantized(raw_k->type)) {
+                        // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
+                        ggml_tensor * rep = nullptr;
+                        ggml_tensor * pw  = raw_k;
+                        for (int64_t n = nt; n > 0; n >>= 1) {
+                            if (n & 1) {
+                                rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
+                            }
+                            if (n > 1) {
+                                pw = ggml_concat(ctx0, pw, pw, 3);
+                            }
+                        }
+                        raw_k = rep;
+                    } else {
+                        raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
+                    }
+                }
+                k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
             }
-            ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
 
             // window mask, then the comp mask at the selected rows (-inf where top-k picked an invisible row); one per top-k source
             ggml_tensor *& kq_mask = gather_mask_of[topk_src];
@@ -1025,12 +1046,24 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     if (hparams.dsv41_cand_src >= 0) {
         inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
         const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
-        if (ci.kq_mask) {
-            const int64_t bs = hparams.dsv41_cand_block_size;
-            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
-            ggml_set_input(cand_pin);
+        static const bool skip_identity = [] {
+            const char * v = getenv("H100_SKIP_FULL_TOPK");
+            return v && atoi(v) == 1;
+        }();
+        // If every block is selected, pinning and ranking the blocks can only add a zero mask.
+        const int64_t bs = hparams.dsv41_cand_block_size;
+        if (ci.kq_mask && (!skip_identity || ci.kq_mask->ne[0] > bs*hparams.dsv41_cand_topk_blocks)) {
+            const int64_t n_blocks = (ci.kq_mask->ne[0] + bs - 1)/bs;
+            if (ci.visible && bs == 8) {
+                ggml_tensor * args[] = { ci.visible };
+                cand_pin = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_blocks, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3], args, 1,
+                        nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pin8"));
+            } else {
+                cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_blocks, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+                ggml_set_input(cand_pin);
+                inp41->cand_pin = cand_pin;
+            }
             ggml_set_name(cand_pin, "cand_pin");
-            inp41->cand_pin = cand_pin;
         }
     }
     auto * inp41_ptr = inp41.get();
@@ -1160,6 +1193,19 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
         ggml_tensor * residual = inpL;
         const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
+        // DSV4.1 consumes the pre weights one sublayer later. Schedule their
+        // calculation together with the matching post and comb tensors, so the
+        // CUDA backend can evaluate the three independent branches together.
+        static const bool batch_hc = [] {
+            const char * v = getenv("H100_HC");
+            return v && atoi(v) > 0;
+        }();
+        const bool group_hc = batch_hc && cparams.fused_dsv4_hc_comb && inpL->ne[2] <= 8;
+        if (group_hc) {
+            ggml_build_forward_expand(gf, attn_mix.post);
+            ggml_build_forward_expand(gf, attn_mix.comb);
+            ggml_build_forward_expand(gf, attn_mix.pre);
+        }
 
         // the first layer's attention collapses with the identity pre-mix: copy 0
         cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
@@ -1183,6 +1229,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, residual);
         ggml_build_forward_expand(gf, ffn_mix.post);
         ggml_build_forward_expand(gf, ffn_mix.comb);
+        if (group_hc) {
+            ggml_build_forward_expand(gf, ffn_mix.pre);
+        }
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
