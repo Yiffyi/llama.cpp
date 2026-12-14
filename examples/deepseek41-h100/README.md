@@ -1,0 +1,78 @@
+# DeepSeek V4.1 Flash 1017 on four H100s
+
+This branch targets interactive, text-only inference with four local H100 SXM 80 GB GPUs connected by NVLink. It builds on [ggml-org/llama.cpp at bb22f87](https://github.com/ggml-org/llama.cpp/tree/bb22f878d0093ba2ee34f7bb8d5c1a3feec8b25b). Treat the profile as experimental. Leave the H100 environment variables unset for other hardware or model families.
+
+## Input files
+
+The tested target used the nine UD-Q4_K_XL shards from [Unsloth 1017](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/dfcee0ec8d6b874c6663eca0fc55d90ab32534c8), with the [Huihui patch](https://huggingface.co/huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF/tree/73fa239749dfc09e847ea5e1149626d064224d92) applied separately. The patch changes the attention output projections in layers 11 through 28 of shard 9. This repository contains no model weights. Start with the local, ready-to-load GGUF shards. Follow the model publisher's instructions if applying the patch yourself.
+
+The legacy Engram shard has one tensor named `per_layer_token_embd.weight` with 256 columns, 768022850 rows and 264 bytes per row. The loader checks the exact shape, file size, name and original type before using the block-scaled MXFP8 reader. It leaves ordinary E4M3 files alone. No GGUF header is rewritten on disk.
+
+Keep the files on fast local storage. The test system had 512 GiB of RAM and a CPU quota equivalent to 32 cores. Allow about 500 GiB of free local storage for this model and the two drafts. The mapped host table alone takes about 189 GiB of page cache. The profiles assume exclusive access to all four GPUs. They leave little space for other GPU processes.
+
+## Build the server
+
+From the repository root, with CUDA 13, NCCL development files, CMake, Ninja and a compatible C++ compiler installed, run
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=90-real -DGGML_CUDA=ON \
+  -DGGML_CUDA_NCCL=ON -DGGML_CUDA_GRAPHS=ON -DGGML_CUDA_FA=ON \
+  -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF -DGGML_OPENMP=ON \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_COMMON=ON -DBUILD_SHARED_LIBS=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF \
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+cmake --build build --target llama-server -j 12
+```
+
+## Prepare the draft once
+
+The original Q8_0 DSpark file from the same Unsloth revision needs a copy of the target's token embedding and output head for this placement. Use Python 3.12 and an existing directory with space for the new 9.38 GB file. The builder reads the inputs without modifying them and refuses to replace an existing output.
+
+```bash
+cd examples/deepseek41-h100
+weights=/data/UD-Q4_K_XL
+drafts=/data/dspark
+prefix="$weights/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL"
+export MODEL="$prefix-00001-of-00009.gguf"
+export DRAFT_MODEL="$drafts/dspark-1017-Q8_0-standalone.gguf"
+python3 standalone_draft.py "$drafts/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf" \
+  "$prefix-00009-of-00009.gguf" "$DRAFT_MODEL"
+sha256sum "$DRAFT_MODEL"
+```
+
+The tested draft had SHA-256 `1894bc311f66f248e49eec8130e27583bcb81b937e6e12e809de29ebd5bf0f20`.
+
+## Serve locally
+
+With `MODEL` and `DRAFT_MODEL` set, run `./serve.sh` for a single slot or `SLOTS=2 ./serve.sh` for occasional parallel requests. Use one server at a time. Override `SERVER` for an out-of-tree build. The wrapper binds to loopback on port 18091 with no authentication. It disables the web UI, network downloads and idle sleep. The first request initializes the compute graphs. Warm the host lookup table on machines with slow page faults before measuring latency.
+
+Each slot has a budget of 278,528 tokens. A 262,144-token input including the template leaves 16,384 positions for output and further history. The server retains the active KV state, uses up to 32 GiB of RAM for displaced prefixes, and can keep up to 72 checkpoints per slot. Checkpoints follow batch boundaries. Reuse depends on identical token prefixes, including tool definitions, system text and reasoning settings. Prefixes are evicted under pressure and lost at shutdown.
+
+```bash
+curl -fsS http://127.0.0.1:18091/health
+curl -fsS http://127.0.0.1:18091/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash-abliterated","messages":[{"role":"user","content":"What is 23+19?"}],"reasoning_effort":"none","temperature":0,"max_tokens":32,"cache_prompt":true}'
+```
+
+## Reproduce the HTTP tests
+
+Run from this directory in another shell. The tests send generated prompts, replace active cache entries and save results in `RESULT_DIR` (default `/tmp/huihui-api-results`). Set `PORT` when using a different port. Avoid other traffic during a measurement.
+
+```bash
+python3 single.py baseline warm decode3 pp16384 pp65536 pp262144 longprofile status
+python3 combined.py chat16 --rounds 2
+python3 combined.py chat256 -n 262144 --kinds code
+python3 budget.py budget
+python3 offset.py offsets 3017 11119 19320 26884 34001 44780 57573 66109
+python3 effort.py effort
+```
+
+* `single.py` measures two short greedy prompts with a forced length of 256 tokens, then cold retrieval requests with 96 generated tokens. The long replay reuses the previous prefix. The three-key check only tests retrieval on these synthetic inputs.
+* `combined.py` times both phases of a single chat request with synthetic Chinese project logs, a natural stop or an output cap, and a cached follow-up. It inspects code syntax without executing generated code. Use `--temperature 0.7` to exercise sampling.
+* `budget.py` checks the exact output count and agreement with a longer greedy answer for 22 small budgets. `offset.py` exercises cache reuse across unaligned boundaries. `effort.py` inspects the template's reasoning markers.
+* For two slots, try `python3 latency.py short`, `python3 measure.py --tag concurrent stress mixed full-input` and then `python3 resume.py recovery 262144` on the same server. The last command expects the two long prompts from `full-input` to be cached. The second prompt's server timings may include scheduling delays.
+
+The reported input rate uses newly evaluated tokens. A high cache hit can have a small input rate and a much shorter wait. Check `first` for time to the first streamed output, `text_first` for visible text, `seconds` for end-to-end time, and `draft_n_accepted / draft_n` for speculative acceptance. Throughput depends on the token sequence and the sampling configuration. Changes to batch shape and attention reduction order can alter greedy continuations.
