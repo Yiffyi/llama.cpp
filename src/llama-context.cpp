@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "../ggml/src/ggml-backend-meta.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1583,7 +1584,18 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
     ggml_set_name(layer_inp_dev, "layer_inp_dev");
 
+    // A single rank already holds all three mirrored target features.
+    // Keep the reader's buffer on that rank to avoid replicating it on
+    // every device. A different draft device falls back in supports_embd_row.
     layer_inp_dev_dev = model.dev_output();
+    const char * bridge = getenv("H100_BRIDGE");
+    if (bridge && atoi(bridge) && model.arch == LLM_ARCH_DEEPSEEK41 && n_layer_inp == 3 &&
+            model.hparams.n_embd == 5120 && layer_inp_dev_dev) {
+        layer_inp_backend = ggml_backend_meta_feature_writer(backend_from_dev(layer_inp_dev_dev));
+        if (layer_inp_backend) {
+            layer_inp_dev_dev = ggml_backend_get_device(layer_inp_backend);
+        }
+    }
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
@@ -1600,7 +1612,9 @@ void llama_context::layer_inp_dev_alloc() {
     LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
             ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
 
-    layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
+    if (!layer_inp_backend) {
+        layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
+    }
     if (layer_inp_backend && !ev_layer_inp_written) {
         ev_layer_inp_written.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
@@ -2425,7 +2439,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            if (inject_src->layer_inp_dev_dev != inject_src->model.dev_output()) {
+                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            } else {
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2627,6 +2645,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+        if (layer_inp_dev && layer_inp_dev_dev != model.dev_output()) {
+            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+            static const bool check = [] {
+                const char * bridge = getenv("H100_BRIDGE");
+                return bridge && atoi(bridge) == 2;
+            }();
+            static thread_local int checked = 0;
+            const bool compare = check && ubatch.n_tokens <= 16 && checked++ < 120;
+            size_t offset = 0;
+            for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+                if (cparams.embeddings_layer_inp[il]) {
+                    auto * t = res->get_layer_inp(il);
+                    GGML_ASSERT(t && ggml_nelements(t) == int64_t(model.hparams.n_embd)*ubatch.n_tokens);
+                    ggml_backend_meta_write_features(ggml_backend_sched_get_tensor_backend(sched.get(), t),
+                        layer_inp_backend, t, layer_inp_dev, ubatch.data->batch_idxs.data(), ubatch.n_tokens, offset, compare);
+                    offset += model.hparams.n_embd*sizeof(float);
+                }
+            }
+            GGML_ASSERT(offset == layer_inp_dev->nb[1]);
+        }
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
@@ -3224,7 +3262,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
-        /*.layer_inp_dev =*/ layer_inp_dev,
+        /*.layer_inp_dev =*/ layer_inp_dev_dev == model.dev_output() ? layer_inp_dev : nullptr,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,

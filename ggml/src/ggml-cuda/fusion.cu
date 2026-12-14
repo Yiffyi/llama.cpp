@@ -1866,7 +1866,7 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
 }
 
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
-static int ggml_cuda_match_hc_weights(ggml_cgraph * cgraph, int i, ggml_cuda_hc_args & out) {
+int ggml_cuda_match_hc_weights(ggml_cgraph * cgraph, int i, ggml_cuda_hc_args & out) {
     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
     int idxs[4];
 

@@ -18,5 +18,7 @@ struct ggml_cuda_hc_args {
     ggml_tensor * dst;
 };
 
+int ggml_cuda_match_hc_weights(ggml_cgraph * cgraph, int i, ggml_cuda_hc_args & out);
+
 bool ggml_cuda_h100_hc(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_args & post, ggml_tensor * comb,
         const ggml_cuda_hc_args & pre, ggml_tensor * collapse);

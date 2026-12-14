@@ -2590,6 +2590,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-parallel-q.cuh"
+#include "h100-parallel.cuh"
+#endif
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -2695,6 +2700,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            h100_parallel_mix shared_mix;
+            h100_parallel_q q_branch;
+            const bool can_overlap = stream_ctx.concurrent_events.empty() && (chunk_size == 0 || cgraph->n_nodes < chunk_size);
+#endif
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -2737,6 +2748,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 prev_i = i;
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (can_overlap) {
+                    q_branch.update(*cuda_ctx, cgraph, i);
+                }
+#endif
 
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
@@ -2747,6 +2763,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (can_overlap && i == 2 && cgraph->n_nodes >= 36 && shared_mix.begin(*cuda_ctx, cgraph)) {
+                    i = 18;
+                    continue;
+                }
+#endif
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
@@ -2793,6 +2816,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            q_branch.update(*cuda_ctx, cgraph, cgraph->n_nodes);
+            shared_mix.finish(*cuda_ctx, cgraph);
+#endif
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
