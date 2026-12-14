@@ -2372,6 +2372,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_h100_mx_gate(*cuda_ctx, up, gate, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+#endif
+
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];

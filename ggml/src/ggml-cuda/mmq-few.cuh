@@ -10,5 +10,6 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_cuda_h100_mx_gate(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * glu);
 bool ggml_cuda_h100_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
 #endif

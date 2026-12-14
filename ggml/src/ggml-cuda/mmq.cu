@@ -5,6 +5,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "h100-mxpp.cuh"
+#include "mmq-few.cuh"
 #endif
 
 #include <climits>
@@ -439,11 +440,8 @@ void ggml_cuda_mul_mat_q(
                 CUDA_CHECK(cudaMalloc(&out, ggml_nbytes(dst)));
                 CUDA_CHECK(cudaMemcpyAsync(out, dst_d, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, stream));
             }
-            constexpr size_t smem = 2*(64*17 + 32*36)*sizeof(int);
-            h100_mxpp<32><<<ntj*(ne01/64), dim3(32,4), smem, stream>>>(
-                (const block_mxfp4 *) src0_d, (const block_q8_1_mmq *) args.y, args.ids_dst, args.tile_spec,
-                out, ne01, ne00, ne_get_rows, s1);
-            CUDA_CHECK(cudaGetLastError());
+            h100_mxpp_launch<false>((const block_mxfp4 *) src0_d, (const block_q8_1_mmq *) args.y, args.ids_dst,
+                args.tile_spec, out, ne01, ne00, ne_get_rows, s1, ntj, stream);
             if (check) {
                 ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
                 std::vector<float> a(ggml_nelements(dst)), b(a.size());
@@ -460,6 +458,83 @@ void ggml_cuda_mul_mat_q(
 #endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The fusion matcher has already checked the graph, operand identity, memory
+// ranges, GLU direction and weight strides. Restrict this path to the MOE
+// prefill shapes that use the same full-K accumulation as ordinary MMQ.
+bool ggml_cuda_h100_mx_gate(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * glu) {
+    static const int mode = [] {
+        const char * v = getenv("H100_MX_GATE");
+        const char * j = getenv("H100_MOE_J");
+        return v && j && atoi(j) == 32 ? atoi(v) : 0;
+    }();
+    const ggml_tensor * x = up->src[0];
+    const ggml_tensor * y = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    constexpr int K = 5120, E = 384, U = 6, J = 32;
+    if (!mode || x->type != GGML_TYPE_MXFP4 || y->ne[2] < 1024 || y->ne[2] > 16384 ||
+            x->ne[0] != K || (x->ne[1] != 640 && x->ne[1] != 512) || x->ne[2] != E || x->ne[3] != 1 ||
+            y->type != GGML_TYPE_F32 || y->ne[0] != K || y->ne[1] != 1 || y->ne[3] != 1 ||
+            ids->type != GGML_TYPE_I32 || ids->ne[0] != U || ids->ne[1] != y->ne[2] || !ggml_is_matrix(ids) ||
+            ids->nb[0] != sizeof(int) || ids->nb[1] % sizeof(int) || ids->nb[1] > INT_MAX ||
+            ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU_CLAMP || ggml_prec_get_src(up, 1) != ggml_prec_get_src(gate, 1) ||
+            ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE ||
+            glu->type != GGML_TYPE_F32 || up->type != glu->type || gate->type != glu->type ||
+            glu->ne[0] != x->ne[1] || glu->ne[1] != U || glu->ne[2] != y->ne[2] || glu->ne[3] != 1 ||
+            !ggml_is_contiguous(glu) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) ||
+            ((uintptr_t(x->data) | uintptr_t(gate->src[0]->data)) & 3)) {
+        return false;
+    }
+    const int n = y->ne[2], m = x->ne[1], count = n*U, ntj = (count + J - 1)/J + E;
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const bool fallback = ggml_cuda_mmq_needs_fallback(m);
+    if (dev.cc != GGML_CUDA_CC_HOPPER ||
+            ggml_cuda_mmq_get_J_best(x->type, J, fallback, dev.cc, dev.smpbo, GGML_PREC_Q8) != J) {
+        return false;
+    }
+    const int rows = ggml_cuda_mmq_get_config(x->type, J, fallback, dev.cc, GGML_PREC_Q8).I;
+    const int tiles = ntj*((m + rows - 1)/rows);
+    const int waves = (tiles + dev.nsm - 1)/dev.nsm;
+    if (100*tiles/(dev.nsm*waves) < 90) {
+        return false;
+    }
+
+    const auto stream = ctx.stream();
+    {
+        ggml_cuda_pool_alloc<int32_t> inverse(ctx.pool(), count);
+        ggml_cuda_pool_alloc<int32_t> destinations(ctx.pool(), count + J - 1);
+        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> specs(ctx.pool(), ntj);
+        ggml_cuda_pool_alloc<block_q8_1_mmq> activation(ctx.pool(), count*(K/QK8_1_MMQ) + J);
+        ggml_cuda_launch_mm_ids_helper((const int *) ids->data, inverse.get(), destinations.get(), specs.get(),
+            E, n, U, 1, J, ids->nb[1]/sizeof(int), 1, true, glu->data, m, m, m*U, glu->type, stream);
+        CUDA_CHECK(cudaGetLastError());
+        quantize_scatter_mmq_q8_1_cuda(y->data, y->type, inverse.get(), activation.get(), x->type,
+            K, K, K, n, count, U, stream);
+        CUDA_CHECK(cudaGetLastError());
+        h100_mxpp_launch<true>((const block_mxfp4 *) x->data, activation.get(), destinations.get(), specs.get(),
+            (float *) glu->data, m, K, count, m, ntj, stream, (const block_mxfp4 *) gate->src[0]->data,
+            ggml_get_op_params_f32(glu, 3));
+    }
+    if (mode == 2 && n <= 2112) {
+        static std::atomic<int> checks{0};
+        cudaStreamCaptureStatus capture;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        if (capture == cudaStreamCaptureStatusNone && checks++ < 32) {
+            std::vector<float> a(ggml_nelements(glu)), b(a.size());
+            CUDA_CHECK(cudaMemcpyAsync(a.data(), glu->data, ggml_nbytes(glu), cudaMemcpyDeviceToHost, stream));
+            ggml_cuda_mul_mat_q(ctx, gate->src[0], y, ids, gate);
+            ggml_cuda_mul_mat_q(ctx, x, y, ids, up);
+            ggml_cuda_op_swiglu_clamp(ctx, glu);
+            CUDA_CHECK(cudaMemcpyAsync(b.data(), glu->data, ggml_nbytes(glu), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            GGML_ASSERT(memcmp(a.data(), b.data(), ggml_nbytes(glu)) == 0);
+            GGML_LOG_INFO("H100MXG identical: m=%d n=%d values=%zu\n", m, n, a.size());
+        }
+    }
+    return true;
+}
+#endif
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
