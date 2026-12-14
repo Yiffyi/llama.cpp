@@ -734,6 +734,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
+            // With CPU target sampling the logits are copied to the host,
+            // so each rank can produce a contiguous quarter of the rows.
+            // The draft model keeps its own unsplit output projection.
+            static const bool shard_output = [] {
+                const char * v = getenv("H100_VOCAB");
+                return v && atoi(v) == 1;
+            }();
+            if (shard_output && ud->model->arch == LLM_ARCH_DEEPSEEK41 && ud->n_devices == 4 &&
+                    tensor->type == GGML_TYPE_Q8_0 && tensor->ne[0] == 5120 && tensor->ne[1] == 129280) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            }
             if (is_dsv4) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
