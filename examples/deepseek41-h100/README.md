@@ -57,6 +57,12 @@ curl -fsS http://127.0.0.1:18091/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-abliterated","messages":[{"role":"user","content":"What is 23+19?"}],"reasoning_effort":"none","temperature":0,"max_tokens":32,"cache_prompt":true}'
 ```
 
+## Tuning for interactive sessions
+
+The single slot uses 8,192 logical tokens, a microbatch of 2,048 and a tile width of 32 for MXFP4 experts. Changing to `BATCH=4096` gives finer checkpoints for frequent edits to earlier messages. Larger logical batches can help long uninterrupted reads. The checkpoint step is a minimum. An 8,192-token batch still produces periodic checkpoints only at batch boundaries. `branches.py` changes an earlier ticket number several times to measure the cost of replay.
+
+The loader divides large expert tensors into disjoint ranges with four host workers per rank. They copy strided data to temporary contiguous chunks before uploading. Use `H100_LOAD_PACK=2` to compare the first layer's three expert tensors with the mapped source after upload. Set `H100_LOAD_PACK=0 H100_LOAD_DEMAND=0` to restore the original transfer and prefetch behavior. `H100_SCORE_MIB` is a target for one score chunk. It does not limit total device memory. The fast paths are opt-in outside this wrapper.
+
 ## Reproduce the HTTP tests
 
 Run from this directory in another shell. The tests send generated prompts, replace active cache entries and save results in `RESULT_DIR` (default `/tmp/huihui-api-results`). Set `PORT` when using a different port. Avoid other traffic during a measurement.
@@ -65,6 +71,7 @@ Run from this directory in another shell. The tests send generated prompts, repl
 python3 single.py baseline warm decode3 pp16384 pp65536 pp262144 longprofile status
 python3 combined.py chat16 --rounds 2
 python3 combined.py chat256 -n 262144 --kinds code
+python3 branches.py forks
 python3 budget.py budget
 python3 offset.py offsets 3017 11119 19320 26884 34001 44780 57573 66109
 python3 effort.py effort
