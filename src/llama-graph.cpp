@@ -4885,7 +4885,18 @@ void llm_graph_context::build_sampling() const {
             }
 
             if (data.logits != nullptr) {
-                if (active) {
+                // The DSpark greedy proposal reader consumes only the token
+                // indices. Keep the full logits in the graph but avoid reading
+                // five complete vocabulary rows back over PCIe in each step.
+                static const bool token_only = [] {
+                    const char * v = getenv("H100_DRAFT_IDS");
+                    const char * a = getenv("HUIHUI_DSPARK_ARGMAX");
+                    return v && atoi(v) == 1 && a && atoi(a) == 1;
+                }();
+                const bool skip = token_only && cparams.ctx_other && model.arch == LLM_ARCH_DFLASH &&
+                    model.dspark_markov_w2 && data.sampled && !data.probs && !data.candidates &&
+                    strcmp(data.sampled->name, "greedy_argmax") == 0;
+                if (active && !skip) {
                     res->t_sampled_logits[row] = data.logits;
                 }
                 outs[1] = data.logits;
