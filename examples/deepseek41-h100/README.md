@@ -67,6 +67,10 @@ The target uses host sampling. `H100_VOCAB` partitions its Q8_0 output head acro
 
 On SM90, `H100_MXPP` uses an integer MMA kernel for the model's 32-column MXFP4 expert tiles. `H100_FA` keeps both halves of the compact K/V tensor in shared memory when the two tensors alias. These paths keep the original accumulation order for each eligible grid. Set either switch to 2 to run an in-process byte comparison on selected uncaptured launches. `H100_SIMD` uses AVX512F when available to accelerate the same greedy and top-k checks on the host. For a sampling cross-check, set `H100_VALIDATE_GREEDY=200 H100_PREFILTER_TOP_K=200` and run `python3 measure.py --tag verify chinese sampled`.
 
+`H100_MX_WIDE` uses aligned 16-byte transfers to stage four MXFP4 blocks at a time. `H100_MX_GATE` groups expert indices and quantizes the shared input once, then combines both routed projections and the clamped SwiGLU for full-K prefill tiles. Set `H100_MX_GATE=2 H100_MXPP=2` to compare selected gate, up and down outputs with the separate operations. Disable both MXFP4 paths with `H100_MX_GATE=0 H100_MXPP=0`.
+
+`H100_FA64` gathers the original and compressed K/V rows directly into shared memory on 132-SM Hopper GPUs. It applies to 512-wide attention with six query positions, 16 local heads and a shared selection mask. Set it to 2 to compare selected outputs byte for byte with the explicit gather and ordinary attention. The shorter attention path leaves both KV caches and the checkpoint format unchanged.
+
 During six-position verification, `H100_PAIR` shares Q8 activation quantization between compatible gate and up projections. `H100_DMOE` specializes the five-token DSpark block with three selected experts. `H100_INPUT_PACK` packs eligible small inputs in a pinned host buffer for each meta backend. With the draft on CUDA3, `H100_BRIDGE` writes the three mirrored target features into the draft device buffer in the original batch order. At a logical batch of 8,192 the buffer uses 480 MiB on CUDA3. Set `H100_BRIDGE=0 LLAMA_DFLASH_DEV=0` to use host copies.
 
 `H100_PAR_MIX` runs the next-layer mixing coefficients alongside work using the previous coefficients. `H100_PAR_Q` runs independent query and key/value projections on separate streams. Both are restricted to matching six-position subgraphs. Set `H100_PAR_MIX=2` or `H100_BRIDGE=2` to compare selected values against the standard paths. `H100_PAR_Q=2` logs the stream boundaries. Use the same prompt and batching configuration when comparing generated output. Changing the batch shape or restoring a checkpoint can change floating-point rounding and the final text.
@@ -79,6 +83,8 @@ Run from this directory in another shell. The tests send generated prompts, repl
 
 ```bash
 python3 single.py baseline warm decode3 pp16384 pp65536 pp262144 longprofile status
+python3 workload.py mixed-prompts --rounds 2
+python3 workload.py sampled-prompts --temperature 0.7
 python3 combined.py chat16 --rounds 2
 python3 combined.py chat256 -n 262144 --kinds code
 python3 branches.py forks

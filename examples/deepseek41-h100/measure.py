@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import random
@@ -109,6 +110,7 @@ def query(label, payload, chat=False):
         seconds=round(elapsed, 4),
         first=round(first, 4),
         text_first=round(text_first, 4),
+        answer_sha256=hashlib.sha256(out.encode()).hexdigest(),
         **timings,
     )
     if lat:
