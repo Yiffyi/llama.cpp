@@ -3,32 +3,39 @@
 // Two queries reuse a tile of strided F16 index keys. Each warp computes
 // 32 heads x 32 keys. Use the same 16-head accumulation order as the regular
 // CUDA indexer. The staging area doubles as scratch for the warp transpose.
-template <bool precast>
-static __global__ void __launch_bounds__(256, 3) h100_indexer(const void * __restrict__ q,
-                                                              const char * __restrict__ k,
-                                                              const float * __restrict__ w,
-                                                              const half * __restrict__ m,
-                                                              float * __restrict__ dst,
-                                                              int nt,
-                                                              int nk,
-                                                              int sk,
-                                                              int sq,
-                                                              int sw,
-                                                              int sm) {
+template <bool precast, bool candidates = false>
+static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer(
+    const void * __restrict__ q,
+    const char * __restrict__ k,
+    const float * __restrict__ w,
+    const half * __restrict__ m,
+    float * __restrict__ dst,
+    int nt,
+    int nk,
+    int sk,
+    int sq,
+    int sw,
+    int sm,
+    const int32_t * __restrict__ ids = nullptr) {
 #if defined(TURING_MMA_AVAILABLE)
     using namespace ggml_cuda_mma;
-    constexpr int stride = 64;
-    constexpr int s      = 36;
-    constexpr int TILE   = 128;
-    constexpr int T      = 256 / TILE;
-    constexpr int R      = TILE / 32;
+    constexpr int stride  = 64;
+    constexpr int s       = 36;
+    constexpr int TILE    = 128;
+    constexpr int threads = candidates ? 128 : 256;
+    constexpr int T       = threads / TILE;
+    constexpr int R       = TILE / 32;
     constexpr int KROWS = TILE, QROWS = T * 32;
     const int     tbase = blockIdx.y * T, kbase = blockIdx.x * TILE;
     const int     lane = threadIdx.x, warp = threadIdx.y;
     const int     tid = warp * 32 + lane;
     const int     t   = tbase + warp / R;
     const int     r0  = (warp % R) * 32;
-    const int     ki  = kbase + r0 + lane;
+    // For the second stage score only the 2048 blocks of eight keys that
+    // survived the first stage. Leave the full score layout (including -inf
+    // for every other block) intact so the following top-k has the same ties.
+    const int     xk  = kbase + r0 + lane;
+    const int     ki  = candidates ? ids[t * 2048 + xk / 8] * 8 + xk % 8 : xk;
 
     const bool valid = t < nt;
     float      mask  = 0.0f;
@@ -42,21 +49,22 @@ static __global__ void __launch_bounds__(256, 3) h100_indexer(const void * __res
         }
     }
 
-    __shared__ uint4 data[192 * 16];
+    __shared__ uint4 data[(QROWS + KROWS) * 16];
     half2 * const    qsm = reinterpret_cast<half2 *>(data);
     half2 * const    ksm = qsm + QROWS * stride;
 
 #    pragma unroll
-    for (int i = 0; i < KROWS / 16; ++i) {
-        const int     id  = tid + i * 256;
+    for (int i = 0; i < KROWS * 16 / threads; ++i) {
+        const int     id  = tid + i * threads;
         const int     row = id / 16, col = id % 16;
-        const uint4 * in = reinterpret_cast<const uint4 *>(k + (kbase + row) * sk);
+        const int     kr = candidates ? ids[tbase * 2048 + (kbase + row) / 8] * 8 + row % 8 : kbase + row;
+        const uint4 * in = reinterpret_cast<const uint4 *>(k + kr * sk);
         *reinterpret_cast<uint4 *>(swizzle<stride>(ksm, id * 4, row)) = in[col];
     }
 
 #    pragma unroll
-    for (int i = 0; i < QROWS / 16; ++i) {
-        const int id  = tid + i * 256;
+    for (int i = 0; i < QROWS * 16 / threads; ++i) {
+        const int id  = tid + i * threads;
         const int row = id / 16, col = id % 16;
         const int tx = min(tbase + row / 32, nt - 1);
         if constexpr (precast) {
@@ -125,7 +133,14 @@ static __global__ void __launch_bounds__(256, 3) h100_indexer(const void * __res
     }
     dst[t * nk + ki] = score + mask;
 #else
-    GGML_UNUSED_VARS(q, k, w, m, dst, nt, nk, sk, sq, sw, sm);
+    GGML_UNUSED_VARS(q, k, w, m, dst, nt, nk, sk, sq, sw, sm, ids);
     NO_DEVICE_CODE;
 #endif
+}
+
+static __global__ void h100_indexer_init(float4 * dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+    }
 }

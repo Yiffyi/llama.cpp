@@ -789,3 +789,41 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
             return false;
     }
 }
+
+bool ggml_cuda_h100_candidates_supported(const ggml_tensor * op) {
+    auto * q = op->src[0], * k = op->src[1], * w = op->src[2], * m = op->src[3], * ids = op->src[4];
+    const int64_t nk = op->ne[0], nt = op->ne[1];
+    return q && k && w && m && ids && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 &&
+        w->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F16 && ids->type == GGML_TYPE_I32 &&
+        op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && ggml_is_contiguous(q) && ggml_is_contiguous(ids) &&
+        op->ne[2] == 1 && op->ne[3] == 1 && nt <= 65535 && nk*nt <= INT32_MAX-1024 &&
+        nk % 128 == 0 && nk >= 16384 && q->ne[0] == 128 && q->ne[1] == 32 && q->ne[2] == nt &&
+        k->ne[0] == 128 && k->ne[2] == nk && k->nb[0] == 2 && k->nb[2] % 16 == 0 && k->nb[2]*nk <= INT32_MAX &&
+        w->ne[0] == 32 && w->ne[1] == nt && w->nb[0] == 4 && w->nb[1]*nt <= INT32_MAX &&
+        m->ne[0] == nk && m->ne[1] == nt && m->nb[0] == 2 && m->nb[1]*nt <= INT32_MAX &&
+        ids->ne[0] == 2048 && ids->ne[1] == nt;
+}
+
+void ggml_cuda_h100_candidates(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
+    auto * q = op->src[0], * k = op->src[1], * w = op->src[2], * m = op->src[3], * blocks = op->src[4];
+    const int nk = op->ne[0], nt = op->ne[1];
+    const auto * keys = static_cast<const char *>(k->data);
+    const auto * weights = static_cast<const float *>(w->data);
+    const auto * mask = static_cast<const half *>(m->data);
+    const auto * ids = static_cast<const int32_t *>(blocks->data);
+    auto * dst = static_cast<float *>(op->data);
+
+    const int n = nk*nt;
+    h100_indexer_init<<<(n + 1023)/1024, 256, 0, ctx.stream()>>>(reinterpret_cast<float4 *>(dst), n/4);
+    const dim3 grid(128, nt);
+    const dim3 block(32, 4);
+    if (nt > 32) {
+        ggml_cuda_pool_alloc<half> hq(ctx.pool(), ggml_nelements(q));
+        ggml_get_to_fp16_cuda(GGML_TYPE_F32)(q->data, hq.get(), ggml_nelements(q), ctx.stream());
+        h100_indexer<true, true><<<grid, block, 0, ctx.stream()>>>(
+            hq.get(), keys, weights, mask, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, m->nb[1]/2, ids);
+    } else {
+        h100_indexer<false, true><<<grid, block, 0, ctx.stream()>>>(
+            q->data, keys, weights, mask, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, m->nb[1]/2, ids);
+    }
+}

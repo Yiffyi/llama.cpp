@@ -745,7 +745,21 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
                 };
                 ggml_tensor * score = nullptr;
-                if (fused_idx) {
+                static const bool h100_candidates = [] {
+                    const char * v = getenv("H100_CANDIDATES");
+                    return v && atoi(v) == 1;
+                }();
+                const bool selected = h100_candidates && fused_idx && use_blk && bs == 8 && n_stream == 1 &&
+                    n_comp % 128 == 0 && n_comp >= 32768 && n_comp*nc < INT32_MAX-1024 &&
+                    cand_sel->ne[0] == 2048 && n_idx_head == 32 && n_idx_embd == 128 &&
+                    ik->type == GGML_TYPE_F16 && ggml_is_contiguous(iq);
+                if (selected) {
+                    // Score only the candidate blocks already chosen by the model.
+                    // Retain the original score layout and top-k implementation.
+                    ggml_tensor * args[] = { iq, ik, iw, ci.kq_mask, ggml_cont(ctx0, cand_sel) };
+                    score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_comp, nc, 1, 1, args, 5,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_candidates"));
+                } else if (fused_idx) {
                     score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
                 } else {
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
@@ -769,7 +783,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
                     cb(bmax, "cand_block_score", il);
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
-                } else if (use_blk) {
+                } else if (use_blk && !selected) {
                     // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
                     ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
                     const int64_t k_b = bsel->ne[0];
