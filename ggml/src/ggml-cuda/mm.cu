@@ -8,6 +8,9 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+#include "h100-mix.cuh"
+#endif
 #include <cctype>
 #include <cstring>
 
@@ -110,6 +113,13 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     cudaStream_t main_stream = ctx.stream();
     cublasHandle_t cublas_h = ctx.cublas_handle();
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+    if constexpr (compute_type == GGML_TYPE_F32) {
+        if (ggml_cuda_h100_mix_projection(ctx, src0, src1, dst)) {
+            return false; // no separate scale was applied
+        }
+    }
+#endif
     const size_t src0_ts = ggml_type_size(src0->type);
     GGML_ASSERT(nb00 == src0_ts);
     int64_t s01 = nb01 / src0_ts;
