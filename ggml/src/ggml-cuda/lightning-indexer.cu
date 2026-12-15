@@ -865,6 +865,10 @@ void ggml_cuda_h100_bounds(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
     const auto * keys = static_cast<const char *>(k->data);
     GGML_ASSERT((uintptr_t(keys) & 15) == 0);
     const auto * weights = static_cast<const float *>(w->data);
+    static const bool skip = [] {
+        const char * v = std::getenv("H100_SKIP_PADDED");
+        return v && atoi(v) == 1;
+    }();
     const auto * visible = static_cast<const int32_t *>(m->data);
     const auto * ids = blocks ? static_cast<const int32_t *>(blocks->data) : nullptr;
     auto * dst = static_cast<float *>(op->data);
@@ -878,6 +882,9 @@ void ggml_cuda_h100_bounds(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
             ggml_get_to_fp16_cuda(GGML_TYPE_F32)(q->data, hq.get(), ggml_nelements(q), ctx.stream());
             h100_indexer<true, sparse, true, compact><<<grid, block, 0, ctx.stream()>>>(
                 hq.get(), keys, weights, visible, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, 0, ids);
+        } else if (skip) {
+            h100_indexer<false, sparse, true, compact, true><<<grid, block, 0, ctx.stream()>>>(
+                q->data, keys, weights, visible, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, 0, ids);
         } else {
             h100_indexer<false, sparse, true, compact><<<grid, block, 0, ctx.stream()>>>(
                 q->data, keys, weights, visible, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, 0, ids);

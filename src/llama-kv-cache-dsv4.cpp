@@ -660,8 +660,9 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
     // Keep the mask (and with it the compressed-attention branch) present even
     // before the first block is visible, so the graph topology never changes.
     // Padded slots are masked out; comp cache buffers are zero-initialized.
-    // Keep compressed masks stable for several prefill ubatches. Decoding
-    // keeps the original small buckets, and padded columns remain invisible.
+    // Keep compressed masks stable for several prefill ubatches. DSpark
+    // verification can pad to the cache capacity to avoid graph recaptures.
+    // Limit this larger bucket to small batches to bound mask allocation.
     static const uint32_t pp_bucket = []() -> uint32_t {
         const char * env = getenv("H100_KV_PAD");
         const int n = env ? atoi(env) : 0;
@@ -670,9 +671,10 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
     static const uint32_t tg_bucket = []() -> uint32_t {
         const char * env = getenv("H100_KV_PAD_TG");
         const int n = env ? atoi(env) : 0;
-        return n >= 256 && n <= 8192 && !(n & (n-1)) ? n : 256;
+        return n >= 256 && n <= 1048576 && !(n & (n-1)) ? n : 256;
     }();
-    const int64_t pad = ubatch.n_tokens >= 128 ? pp_bucket : tg_bucket;
+    const uint32_t tg_pad = ubatch.n_tokens <= 8 ? tg_bucket : std::min(tg_bucket, 2048u);
+    const int64_t pad = ubatch.n_tokens >= 128 ? pp_bucket : tg_pad;
     plan.n_kv = std::min<int64_t>(kv_size, std::max<int64_t>(GGML_PAD(plan.n_kv, pad), pad));
 
     std::sort(persist_rows.begin(), persist_rows.end(),

@@ -878,17 +878,22 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 
 #ifdef USE_CUDA_GRAPH
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
-        next_graph_eviction_time = time_now + 10'000'000;
+    static const int64_t keep = []() -> int64_t {
+        const char * s = getenv("H100_GRAPH_KEEP");
+        const int seconds = s ? atoi(s) : 0;
+        return int64_t(seconds > 0 && seconds <= 600 ? seconds : 10) * 1000000;
+    }();
+    // Give cached graphs time to be reused after an idle period.
+    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= keep) {
+        next_graph_eviction_time = time_now + keep;
     }
     last_graph_use_time = time_now;
 
-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
+    // Sweep every 5s during active use, using the configured age limit.
     if (time_now >= next_graph_eviction_time) {
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= keep) {
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -2431,13 +2436,30 @@ static bool h100_verification_shape(const ggml_cgraph * cgraph) {
         return false;
     }
     const ggml_tensor * out = cgraph->nodes[cgraph->n_nodes - 1];
-    return out->type == GGML_TYPE_F32 && out->ne[1] == n && out->ne[2] == 1 && out->ne[3] == 1 &&
-           (out->ne[0] == 5120 || out->ne[0] == 129280);
+    static const bool short_graph = [] {
+        const char * v = getenv("H100_SHORT_GRAPH");
+        return v && atoi(v) == 1;
+    }();
+    // DSpark can verify a truncated draft. The sharded output head
+    // exposes one quarter of the vocabulary on each of the four ranks.
+    return out->type == GGML_TYPE_F32 && out->ne[2] == 1 && out->ne[3] == 1 &&
+           (out->ne[1] == n || (short_graph && out->ne[1] == 3)) &&
+           (out->ne[0] == 5120 || out->ne[0] == 129280 || (short_graph && out->ne[0] == 32320));
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     // Keep the repeated verification graph separate from prompt and final-token
     // graphs sharing its metadata address. Full property checks still apply.
+    static const bool stable = [] {
+        const char * v = getenv("H100_GRAPH_KEY");
+        return v && atoi(v) == 1;
+    }();
+    if (stable && h100_verification_shape(cgraph)) {
+        // Tensor-parallel subgraphs live in a per-scheduler arena. Their
+        // first node can move when sequence length changes. A new UID
+        // still revalidates every tensor before using the executable.
+        return reinterpret_cast<const unsigned char *>(cgraph) + 2;
+    }
     const auto * key = reinterpret_cast<const unsigned char *>(cgraph->nodes[0]);
     return key + (h100_verification_shape(cgraph) ? 1 : 0);
 }
@@ -2900,11 +2922,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
             // With a warmed CUDA pool the verification pass is expected to
             // repeat. Capture it immediately on a changed shape.
-            static const bool eager = [] {
+            static const int eager = [] {
                 const char * v = getenv("H100_EAGER_VERIFY");
-                return v && atoi(v) == 1;
+                return v ? atoi(v) : 0;
             }();
-            if (eager && h100_verification_shape(cgraph) && properties_changed && !graph->instances.empty()) {
+            if (eager > 0 && h100_verification_shape(cgraph) && properties_changed &&
+                    (eager == 2 || !graph->instances.empty())) {
                 graph->warmup_complete = true;
                 use_cuda_graph = true;
                 cuda_graph_update_required = true;

@@ -5,7 +5,7 @@
 // Two queries reuse a tile of strided F16 index keys. Each warp computes
 // 32 heads x 32 keys. Use the same 16-head accumulation order as the regular
 // CUDA indexer. The staging area doubles as scratch for the warp transpose.
-template <bool precast, bool candidates = false, bool bounded = false, bool compact = false>
+template <bool precast, bool candidates = false, bool bounded = false, bool compact = false, bool skip_masked = false>
 static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer(
     const void * __restrict__ q,
     const char * __restrict__ k,
@@ -49,7 +49,7 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
         }
     };
     float mask = 0.0f;
-    if constexpr (precast) {
+    if constexpr (precast || skip_masked) {
         mask = valid ? get_mask() : -INFINITY;
         if (__syncthreads_and(mask == -INFINITY)) {
             if (valid) {
@@ -138,7 +138,7 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
         }
         score += v;
     }
-    if constexpr (!precast) {
+    if constexpr (!precast && !skip_masked) {
         mask = get_mask();
     }
     dst[t * nk + slot] = score + mask;
