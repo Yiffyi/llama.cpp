@@ -5,7 +5,7 @@
 // Two queries reuse a tile of strided F16 index keys. Each warp computes
 // 32 heads x 32 keys. Use the same 16-head accumulation order as the regular
 // CUDA indexer. The staging area doubles as scratch for the warp transpose.
-template <bool precast, bool candidates = false, bool bounded = false>
+template <bool precast, bool candidates = false, bool bounded = false, bool compact = false>
 static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer(
     const void * __restrict__ q,
     const char * __restrict__ k,
@@ -34,11 +34,12 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
     const int     t   = tbase + warp / R;
     const int     r0  = (warp % R) * 32;
     // For the second stage score only the 2048 blocks of eight keys that
-    // survived the first stage. Leave the full score layout (including -inf
-    // for every other block) intact so the following top-k has the same ties.
+    // survived the first stage. A compact output requires sorted block
+    // IDs so the following top-k keeps the original tie order.
     const int     xk  = kbase + r0 + lane;
     const int     ki  = candidates ? ids[t * 2048 + xk / 8] * 8 + xk % 8 : xk;
 
+    const int     slot = compact ? xk : ki;
     const bool valid    = t < nt;
     const auto get_mask = [&]() {
         if constexpr (bounded) {
@@ -52,7 +53,7 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
         mask = valid ? get_mask() : -INFINITY;
         if (__syncthreads_and(mask == -INFINITY)) {
             if (valid) {
-                dst[t * nk + ki] = -INFINITY;
+                dst[t * nk + slot] = -INFINITY;
             }
             return;
         }
@@ -140,7 +141,7 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
     if constexpr (!precast) {
         mask = get_mask();
     }
-    dst[t * nk + ki] = score + mask;
+    dst[t * nk + slot] = score + mask;
 #else
     GGML_UNUSED_VARS(q, k, w, m, dst, nt, nk, sk, sq, sw, sm, ids);
     NO_DEVICE_CODE;

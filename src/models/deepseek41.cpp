@@ -767,10 +767,25 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const char * v = getenv("H100_SCORE_MIB");
                 return v ? std::clamp(atoi(v), 0, 2048) : 0;
             }();
+            static const int shortlist_mode = [] {
+                const char * v = getenv("H100_SHORTLIST");
+                const char * b = getenv("H100_INDEX_BOUNDS");
+                const char * i = getenv("H100_INDEXER");
+                const char * c = getenv("H100_CANDIDATES");
+                return v && b && atoi(b) == 1 && i && atoi(i) == 1 && c && atoi(c) == 1 ? atoi(v) : 0;
+            }();
+            const bool shortlist = (shortlist_mode == 1 || shortlist_mode == 2) &&
+                    bounds && n_stream == 1 && n_tok >= 3 && n_comp >= 32768 && n_comp % 128 == 0 &&
+                    hparams.dsv41_cand_block_size == 8 && hparams.dsv41_cand_topk_blocks == 2048 &&
+                    hparams.indexer_top_k == 512 && n_idx_head == 32 && n_idx_embd == 128 &&
+                    ik->type == GGML_TYPE_F16 && ik->nb[2] % 16 == 0 && ik->nb[2]*n_comp <= INT32_MAX &&
+                    ggml_is_contiguous(iq) && n_comp*n_tok < INT32_MAX-1024;
+            const int64_t score_width = shortlist && cand_sorted && hparams.dsv41_cand_src < il &&
+                    shortlist_mode == 1 ? 16384 : n_comp;
             int64_t parts = 1;
             if (fused_idx && (n_stream == 1 || dual) && budget_mi && n_tok >= 128) {
                 const int64_t capacity = int64_t(budget_mi)*1024*1024/sizeof(float);
-                parts = std::clamp<int64_t>((n_tok*n_comp*n_stream + capacity-1)/capacity, 1, std::min<int64_t>(16, n_tok/64));
+                parts = std::clamp<int64_t>((n_tok*score_width*n_stream + capacity-1)/capacity, 1, std::min<int64_t>(16, n_tok/64));
             }
             const int64_t chunk = fused_idx ? (n_tok+parts-1)/parts :
                 std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
@@ -816,6 +831,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     n_idx_head == 32 && n_idx_embd == 128 && ik->type == GGML_TYPE_F16 &&
                     ik->nb[2] % 16 == 0 && ik->nb[2]*n_comp <= INT32_MAX && ggml_is_contiguous(qpart);
                 ggml_tensor * selection = selected ? ggml_cont(ctx0, parts > 1 ? rows(cand_sel) : cand_sel) : nullptr;
+                const bool narrow = direct && selected && shortlist && cand_sorted && nc >= 3;
                 if (!direct || index_mode == 2) {
                     ggml_tensor * mpart = ci.kq_mask;
                     if (bounds && parts > 1) {
@@ -844,9 +860,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                                 mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
                     }
                 }
+                ggml_tensor * ref_top_k = nullptr;
                 if (direct) {
-                    // Keep exact score and top-k layouts while avoiding an
-                    // expanded mask, including the candidate-only pass.
+                    // For a sorted shortlist, store the scores densely in
+                    // block order and map just the selected IDs back.
                     ggml_tensor * args[6] = { qpart, ik, wpart, rows(bounds) };
                     int count = 4;
                     if (selection) {
@@ -855,19 +872,39 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     if (score) {
                         args[count++] = score; // optional reference for bitwise validation
                     }
-                    score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_comp, nc, 1, 1, args, count,
-                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_bounds"));
+                    const auto make_scores = [&](int64_t width) {
+                        return ggml_custom_4d(ctx0, GGML_TYPE_F32, width, nc, 1, 1, args, count,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_bounds"));
+                    };
+                    if (narrow && shortlist_mode == 2) {
+                        ref_top_k = ggml_top_k(ctx0, make_scores(n_comp), 512);
+                    }
+                    score = make_scores(narrow ? 16384 : n_comp);
                 }
                 cb(score, "idx_score", il);
 
                 if (pick_blk) {
                     // best position per block, pin the newest block, keep the top blocks
-                    ggml_tensor * s2 = ggml_reshape_2d(ctx0, score, n_comp, nc*n_stream);
-                    if (n_blk*bs != n_comp) {
-                        s2 = ggml_concat(ctx0, s2, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_blk*bs - n_comp, nc*n_stream), -INFINITY), 0);
+                    static const int pool_mode = [] {
+                        const char * v = getenv("H100_POOL8");
+                        return v ? atoi(v) : 0;
+                    }();
+                    const bool pool = (pool_mode == 1 || pool_mode == 2) && bounds && bs == 8 && n_blk*bs == n_comp &&
+                            n_comp*nc*n_stream <= INT32_MAX && ggml_is_contiguous(score);
+                    ggml_tensor * bmax = nullptr;
+                    if (!pool || pool_mode == 2) {
+                        ggml_tensor * s2 = ggml_reshape_2d(ctx0, score, n_comp, nc*n_stream);
+                        if (n_blk*bs != n_comp) {
+                            s2 = ggml_concat(ctx0, s2, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_blk*bs - n_comp, nc*n_stream), -INFINITY), 0);
+                        }
+                        bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
+                        bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
                     }
-                    ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
-                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
+                    if (pool) {
+                        ggml_tensor * args[] = { score, ggml_cont(ctx0, rows(bounds)), bmax };
+                        bmax = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_blk, nc, 1, n_stream, args, bmax ? 3 : 2,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_pool"));
+                    }
                     cb(bmax, "cand_block_score", il);
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
                 } else if (use_blk && !selected) {
@@ -895,7 +932,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
-                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                auto * chosen = ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k));
+                if (narrow) {
+                    ggml_tensor * args[] = { chosen, selection, ref_top_k };
+                    chosen = ggml_custom_4d(ctx0, GGML_TYPE_I32, 512, nc, 1, 1, args, ref_top_k ? 3 : 2,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_map"));
+                }
+                parts_top_k.push_back(chosen);
                 if (parts > 1) {
                     // Consume both uses now, so all chunks can reuse the same score buffer.
                     if (pick_blk) {
@@ -918,6 +961,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             if (pick_blk) {
                 cand_sel    = join(parts_sel);
                 cand_n_comp = n_comp;
+                cand_sorted = shortlist;
+                if (cand_sorted) {
+                    // All consumers see this ordering, also after prefix
+                    // pruning. Ascending IDs preserve the radix tie break.
+                    ggml_tensor * args[] = { ggml_cont(ctx0, cand_sel) };
+                    cand_sel = ggml_custom_4d(ctx0, GGML_TYPE_I32, 2048, n_tok, 1, 1, args, 1,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_sort"));
+                }
                 // compute it here: else the scores of this layer stay allocated until the first consumer layer
                 ggml_build_forward_expand(gf, cand_sel);
             }

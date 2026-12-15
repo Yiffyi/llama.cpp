@@ -786,6 +786,8 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_dspark_join", h100_draft_join_ok, h100_draft_join },
     { "ggml_internal_dsv41_bounds", ggml_cuda_h100_bounds_supported, ggml_cuda_h100_bounds },
     { "ggml_internal_dsv41_candidates", ggml_cuda_h100_candidates_supported, ggml_cuda_h100_candidates },
+    { "ggml_internal_dsv41_pool", h100_pool_supported, h100_pool_forward },
+    { "ggml_internal_dsv41_map", h100_map_supported, h100_map_forward },
     { "ggml_internal_dsv41_sort", h100_sort_supported, h100_sort_forward },
     { "ggml_internal_dsv41_all", h100_all_supported, h100_all_forward },
     { "ggml_internal_dsv41_rows", h100_rows_supported, h100_rows_forward },

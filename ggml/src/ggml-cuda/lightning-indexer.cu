@@ -836,13 +836,14 @@ bool ggml_cuda_h100_bounds_supported(const ggml_tensor * op) {
     const auto * ids = op->src[4] && op->src[4]->type == GGML_TYPE_I32 ? op->src[4] : nullptr;
     const auto * ref = op->src[ids ? 5 : 4];
     const int64_t nk = op->ne[0], nt = op->ne[1];
+    const bool compact = ids && k && nk == 16384 && k->ne[2] >= 32768 && k->ne[2] % 128 == 0;
     return q && k && w && m && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 &&
            w->type == GGML_TYPE_F32 && m->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
            ggml_is_matrix(op) && ggml_is_contiguous(op) && ggml_is_contiguous(q) && ggml_is_contiguous(m) &&
            nk % 128 == 0 && nk >= 512 && nt <= 65535 && nk*nt <= INT32_MAX-1024 &&
            q->ne[0] == 128 && q->ne[1] == 32 && q->ne[2] == nt && q->ne[3] == 1 &&
-           k->ne[0] == 128 && k->ne[1] == 1 && k->ne[2] == nk && k->ne[3] == 1 &&
-           k->nb[0] == 2 && k->nb[2] % 16 == 0 && k->nb[2]*nk <= INT32_MAX &&
+           k->ne[0] == 128 && k->ne[1] == 1 && (k->ne[2] == nk || compact) && k->ne[3] == 1 &&
+           k->nb[0] == 2 && k->nb[2] % 16 == 0 && k->nb[2]*k->ne[2] <= INT32_MAX &&
            ggml_is_matrix(w) && w->ne[0] == 32 && w->ne[1] == nt && w->nb[0] == 4 && w->nb[1]*nt <= INT32_MAX &&
            m->ne[0] == 1 && ggml_nelements(m) == nt &&
            (!ids || (nk >= 16384 && ggml_is_matrix(ids) && ids->ne[0] == 2048 && ids->ne[1] == nt && ggml_is_contiguous(ids))) &&
@@ -867,26 +868,30 @@ void ggml_cuda_h100_bounds(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
     const auto * visible = static_cast<const int32_t *>(m->data);
     const auto * ids = blocks ? static_cast<const int32_t *>(blocks->data) : nullptr;
     auto * dst = static_cast<float *>(op->data);
-    const auto launch = [&](auto selected) {
+    const auto launch = [&](auto selected, auto narrow) {
+        constexpr bool compact = decltype(narrow)::value;
         constexpr bool sparse = decltype(selected)::value;
         const dim3 grid(sparse ? 128 : nk/128, sparse ? nt : (nt+1)/2);
         const dim3 block(32, sparse ? 4 : 8);
         if (nt > 32) {
             ggml_cuda_pool_alloc<half> hq(ctx.pool(), ggml_nelements(q));
             ggml_get_to_fp16_cuda(GGML_TYPE_F32)(q->data, hq.get(), ggml_nelements(q), ctx.stream());
-            h100_indexer<true, sparse, true><<<grid, block, 0, ctx.stream()>>>(
+            h100_indexer<true, sparse, true, compact><<<grid, block, 0, ctx.stream()>>>(
                 hq.get(), keys, weights, visible, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, 0, ids);
         } else {
-            h100_indexer<false, sparse, true><<<grid, block, 0, ctx.stream()>>>(
+            h100_indexer<false, sparse, true, compact><<<grid, block, 0, ctx.stream()>>>(
                 q->data, keys, weights, visible, dst, nt, nk, k->nb[2], 32*128, w->nb[1]/4, 0, ids);
         }
     };
     const int n = nk*nt;
-    if (ids) {
+    if (ids && nk < k->ne[2]) {
+        // All 16384 positions are written, including causally masked keys.
+        launch(std::true_type{}, std::true_type{});
+    } else if (ids) {
         h100_indexer_init<<<(n + 1023)/1024, 256, 0, ctx.stream()>>>(reinterpret_cast<float4 *>(dst), n/4);
-        launch(std::true_type{});
+        launch(std::true_type{}, std::false_type{});
     } else {
-        launch(std::false_type{});
+        launch(std::false_type{}, std::false_type{});
     }
     if (ref) {
         h100_check_scores<<<(n+255)/256, 256, 0, ctx.stream()>>>(

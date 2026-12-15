@@ -1574,6 +1574,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
         ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
         int64_t       cand_n_comp = 0;       // compressed rows the candidate source scored
+        bool          cand_sorted = false;   // ascending IDs also after slicing a pruned suffix
 
         // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
         bool sparse = true;
