@@ -12,12 +12,11 @@ slots=${SLOTS:-1}
 ctx=${CTX_PER_SLOT:-278528}
 threads=${THREADS:-16}
 [[ $slots =~ ^[12]$ ]] || { echo 'Use SLOTS=1 or SLOTS=2' >&2; exit 2; }
-if (( slots == 1 )); then
-    batch=${BATCH:-16384}
-    ubatch=${UBATCH:-2048}
-else
-    batch=${BATCH:-12288}
-    ubatch=${UBATCH:-1536}
+batch=${BATCH:-16384}
+ubatch=${UBATCH:-2048}
+if (( slots == 2 )); then
+    export H100_SLOT_GRAPHS=${H100_SLOT_GRAPHS:-2}
+    export H100_DECODE_QUANTUM=${H100_DECODE_QUANTUM:-1}
     export HUIHUI_PREFILL_PER_DECODE=${MIXED_PREFILL:-$ubatch}
     export HUIHUI_SHORT_FIRST=${SHORT_FIRST:-1}
     export HUIHUI_DECODE_BURST=${DECODE_BURST:-24}

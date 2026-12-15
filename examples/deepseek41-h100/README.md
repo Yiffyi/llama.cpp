@@ -91,7 +91,7 @@ H100_TOPK=2 ./build/bin/test-backend-ops test -b CUDA0 -o TOP_K
 
 ## Tuning for interactive sessions
 
-The single slot uses a 16,384-token logical batch and a microbatch of 2,048. Two slots use a 12,288-token batch and a microbatch of 1,536 to leave room for the second KV cache. Two long prompts arriving together can queue for prefill. The two-slot mode helps keep both conversations resident. A short interactive request can run while a long prompt is loading.
+Both profiles use a 16,384-token logical batch and a microbatch of 2,048. With two slots, use `BATCH=12288 UBATCH=1536` if you need more memory headroom. Two long prompts arriving together can queue for prefill. The two-slot mode helps keep both conversations resident. A short interactive request can run while a long prompt is loading.
 
 The checkpoint step is a minimum. A 16,384-token batch still produces periodic checkpoints only at batch boundaries. To use finer checkpoints for frequent edits to earlier messages, try `BATCH=4096`. Check the cost of replay with `branches.py`. Increasing the batch size trades device memory and replay granularity for uninterrupted prompt throughput.
 
@@ -115,6 +115,10 @@ The wrapper uses `DRAFT_LAYOUT=tensor`. The target divides each routed MXFP4 int
 `H100_SHORT_GRAPH=1` recognizes both verification widths and the sharded output head. `H100_GRAPH_KEY=1` gives repeated verification subgraphs their own keys in the scheduler arena. Graph changes still trigger the regular pointer, shape and stride checks. `H100_GRAPH_KEEP=120` raises the eviction threshold during continuous activity from 10 seconds to 120 seconds. Evicting a CUDA graph leaves the model's KV cache intact.
 
 For these slot sizes, `H100_KV_PAD_TG=524288` keeps compressed-attention shapes stable through a full conversation. The padded width is capped at the allocated cache capacity. Only batches of up to eight queries use the large bucket. `H100_SKIP_PADDED=1` lets the bounded indexer skip completely masked tiles. Warm up both verification shapes before measuring short requests.
+
+`H100_TAIL_GRAPH=1` reuses the four-token checkpoint tail with a single output row. On two slots, `H100_SLOT_GRAPHS=2` keeps separate target and draft graph allocations for the two KV offsets. Use 1 to separate target graphs only, or 0 to share all allocations. The second slot can incur one-time setup costs on its first use.
+
+When both independent text requests are generating, `H100_DECODE_QUANTUM=1` alternates complete verification steps. This preserves the narrow single-stream kernels and gives each stream a turn roughly every two steps. Set it to zero for the normal combined batch. The separate `DECODE_BURST` controls how often to admit another chunk of a long prompt while one slot is generating.
 
 ### Kernel and loading options
 
@@ -174,6 +178,7 @@ python3 effort.py effort
 * `summary.py` groups sequential results by workload, sampling temperature, reasoning effort and cache state. It sums the server's newly processed prompt tokens and the generation steps, excluding the first token of each response from decode. Use `--pair run1.json run2.json` for hash comparisons on the same ordered workload or `--json` for machine-readable output.
 * `python3 edit_answer.py edits --step 512` submits the original token IDs up to three edit points inside a long answer, verifies the project ID and checks the replay length. Omit `--step` to measure the baseline without enforcing an interval.
 * Run `python3 cache_paths.py baseline` with host-side caches disabled, then restart with the above cache settings and run `python3 cache_paths.py cached --reference baseline` in the same result directory. This checks token IDs, concurrent tokenization and nine sampler configurations.
+* For a real idle interval use `python3 turns.py 262144 idle --idle-seconds 300`. On the two-slot profile run `python3 interleave.py streams --rounds 5` to compare sampled and greedy responses with serial references, including a disconnect on alternate slots. `python3 measure.py --tag pairs stress` times ten pairs of forced-length requests and `python3 measure.py --tag serial serial` runs them one at a time.
 * `budget.py` checks the exact output count and agreement with a longer greedy answer for 22 small budgets. `offset.py` exercises cache reuse across unaligned boundaries. `effort.py` inspects the template's reasoning markers.
 * `python3 isolation.py isolated` requires two slots. It uses different verification codes in each slot, repeats the equal-length requests with caching, and then switches the two prompts between slots. It flags wrong or missing codes, incorrect lengths, unexpected slot assignment and missed cache hits.
 * For two slots, try `python3 latency.py short`, `python3 measure.py --tag concurrent stress mixed full-input` and then `python3 resume.py recovery 262144` on the same server. The last command expects the two long prompts from `full-input` to be cached. The second prompt's server timings may include scheduling delays.
