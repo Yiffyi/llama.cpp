@@ -917,8 +917,20 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             if (!sel) {
                 GGML_ASSERT(n_comp <= (INT64_C(1) << 24)); // row ids are exact in F32
                 ggml_tensor * ids = ggml_reshape_2d(ctx0, top_k, k_sel, nt);
-                ggml_tensor * ord = ggml_argsort(ctx0, ggml_cast(ctx0, ids, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
-                sel = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids, 1, k_sel, nt), ord), k_sel, nt);
+                static const int sort_mode = [] {
+                    const char * v = getenv("H100_SORT");
+                    return v ? atoi(v) : 0;
+                }();
+                const bool direct = indexed && k_sel == 512 && (sort_mode == 1 || sort_mode == 2);
+                if (!direct || sort_mode == 2) {
+                    ggml_tensor * ord = ggml_argsort(ctx0, ggml_cast(ctx0, ids, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+                    sel = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids, 1, k_sel, nt), ord), k_sel, nt);
+                }
+                if (direct) {
+                    ggml_tensor * args[] = { ids, sel };
+                    sel = ggml_custom_4d(ctx0, GGML_TYPE_I32, k_sel, nt, 1, 1, args, sel ? 2 : 1,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_sort"));
+                }
                 cb(sel, "comp_top_k_sorted", il);
             }
 

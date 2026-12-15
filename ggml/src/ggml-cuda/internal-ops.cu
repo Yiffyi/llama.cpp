@@ -753,6 +753,7 @@ struct ggml_cuda_internal_op {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "h100-rows.cuh"
+#include "h100-sort.cuh"
 
 // Reinsert one quarter of each vocabulary row into a zero-filled tensor.
 // The meta backend performs an FP32 reduction of the disjoint slices.
@@ -784,6 +785,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     { "ggml_internal_dspark_join", h100_draft_join_ok, h100_draft_join },
     { "ggml_internal_dsv41_candidates", ggml_cuda_h100_candidates_supported, ggml_cuda_h100_candidates },
+    { "ggml_internal_dsv41_sort", h100_sort_supported, h100_sort_forward },
     { "ggml_internal_dsv41_all", h100_all_supported, h100_all_forward },
     { "ggml_internal_dsv41_rows", h100_rows_supported, h100_rows_forward },
     { "ggml_internal_dsv41_pack", h100_pack_supported, h100_pack_forward },
