@@ -2725,7 +2725,8 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
+                           bool during_generation = false) {
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -2739,7 +2740,7 @@ private:
                 const auto & cur = **it;
 
                 const bool keep =
-                    cur.id_task == id_task ||
+                    (cur.id_task == id_task && (!during_generation || cur.n_tokens <= slot.task->n_tokens())) ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + params_base.checkpoint_min_step <= next;
@@ -2800,6 +2801,34 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+    }
+
+    // Keep rollback points inside long DSpark answers. A client can edit the tail or
+    // re-tokenize the answer differently when rendering the next chat template.
+    // The last sampled token has not run through the model yet. Only checkpoint
+    // the committed prefix after seq_rm and before drafting the next block.
+    void checkpoint_dspark_answer(server_slot & slot) {
+        static const int step = [] {
+            const char * v = getenv("H100_DECODE_CHECKPOINT");
+            return v ? atoi(v) : 0;
+        }();
+        if (step <= 0 || params_base.n_ctx_checkpoints <= 0 || slot.stats.n_gen <= uint64_t(step) ||
+            ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || slot.spec_is_replay ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->tokens.has_mtmd ||
+            slot.task->is_parent() || slot.task->is_child()) {
+            return;
+        }
+
+        const auto & points = slot.prompt.checkpoints;
+        const int64_t last = points.empty() ? 0 : points.back()->n_tokens;
+        const int64_t n = slot.prompt.n_tokens();
+        if (n - std::max<int64_t>(last, slot.task->n_tokens()) < step ||
+            slot.spec_ckpt.pos_min < 0 || slot.spec_ckpt.pos_max + 1 != n ||
+            slot.spec_ckpt.pos_min != slot.spec_ckpt.pos_max) {
+            return;
+        }
+
+        create_checkpoint(slot, 0, slot.spec_ckpt.pos_min, slot.spec_ckpt.pos_max, true);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -3924,6 +3953,10 @@ private:
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
+                        if (plain_dspark) {
+                            checkpoint_dspark_answer(slot);
+                        }
+
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
@@ -4366,6 +4399,10 @@ private:
                                 }
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                if (reuse.n_past < n_past) {
+                                    SLT_TRC(slot, "replaying %d tokens from a shared prefix of %d (previous length %d)\n",
+                                            n_past - reuse.n_past, n_past, (int) slot.prompt.n_tokens());
+                                }
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
