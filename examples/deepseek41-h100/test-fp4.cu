@@ -1,7 +1,7 @@
 // Standalone CUDA test for the SM90 MXFP4 unpacker.
 // Launch one thread per 32-bit input and compare both output layouts.
 
-#include "ggml.h"
+#include "common.cuh"
 #include "h100-fp4.cuh"
 
 #include <cuda_runtime.h>
@@ -39,11 +39,22 @@ static __global__ void check_fp4(unsigned * failed) {
     }
 }
 
+static __global__ void check_scale(unsigned * failed) {
+    const uint8_t  code     = threadIdx.x;
+    const unsigned expected = __float_as_uint(ggml_cuda_e8m0_to_fp32(code) * 0.5f);
+    const unsigned actual   = __float_as_uint(h100_fp4_scale(code));
+    if (expected != actual && atomicCAS(failed, 0u, 1u) == 0) {
+        printf("exponent %u, expected %08x, got %08x\n", unsigned(code), expected, actual);
+    }
+}
+
 int main() {
     unsigned * device = nullptr;
     unsigned   failed = 0;
     check(cudaMalloc(&device, sizeof(failed)));
     check(cudaMemset(device, 0, sizeof(failed)));
+    check_scale<<<1, 256>>>(device);
+    check(cudaGetLastError());
     check_fp4<<<1 << 24, 256>>>(device);
     check(cudaGetLastError());
     check(cudaMemcpy(&failed, device, sizeof(failed), cudaMemcpyDeviceToHost));
@@ -51,6 +62,6 @@ int main() {
     if (failed) {
         return EXIT_FAILURE;
     }
-    std::puts("All 4294967296 input words matched both layouts.");
+    std::puts("All 256 scales and 4294967296 input words matched both layouts.");
     return EXIT_SUCCESS;
 }

@@ -72,12 +72,27 @@ curl -fsS http://127.0.0.1:18091/v1/chat/completions \
 
 ## Test the MXFP4 unpacker
 
-From the repository root, test both byte orders against all 32-bit inputs. The test uses one GPU and no model files.
+From the repository root, test both byte orders against all 32-bit inputs and check all 256 E8M0 scale codes. The test uses one GPU and no model files.
 
 ```bash
-nvcc -std=c++17 -O3 -arch=sm_90 -Iggml/include -Iggml/src/ggml-cuda \
+nvcc -std=c++17 -O3 -arch=sm_90 -use_fast_math -Iggml/src -Iggml/include -Iggml/src/ggml-cuda \
     examples/deepseek41-h100/test-fp4.cu -o build/test-fp4
 ./build/test-fp4
+```
+
+Use `-ftz=false` in place of `-use_fast_math` to check the subnormal values as well.
+
+## Test tensor-parallel graph submission
+
+The following test uses four differently scaled identity matrices, changes the token count and inputs, and checks the result of four chained reductions on every pass. It uses the shared libraries built above. Each run should print 55 exact passes. The CPU run covers the generic reduction path.
+
+```bash
+export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+g++ -std=c++17 -O1 -Iggml/include -Iggml/src examples/deepseek41-h100/test-meta.cpp \
+    -Lbuild/bin -pthread -lggml -lggml-base -lggml-cpu -o build/test-meta
+CUDA_VISIBLE_DEVICES='' ./build/test-meta CPU
+GGML_CUDA_ALLREDUCE=nccl H100_SUBMIT=0 ./build/test-meta
+GGML_CUDA_ALLREDUCE=nccl H100_SUBMIT=1 ./build/test-meta
 ```
 
 ## Test the CUDA top-k kernels
