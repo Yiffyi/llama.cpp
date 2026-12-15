@@ -389,7 +389,7 @@ def scenario(tag, which):
                 )[0]
 
             parallel(mixed, [0, 1])
-        elif phase == "stress":
+        elif phase in ("stress", "serial"):
 
             def varied(k, i):
                 n = (i * 83 + k * 59) % 233 + 80
@@ -410,7 +410,11 @@ def scenario(tag, which):
                 return row
 
             for i in range(10):
-                parallel(lambda k, i=i: varied(k, i), (0, 1))
+                if phase == "serial":
+                    rows.extend(varied(k, i) for k in (0, 1))
+                    save()
+                else:
+                    parallel(lambda k, i=i: varied(k, i), (0, 1))
         elif phase == "cache":
             history = {}
             for j in "ABCABC":
@@ -468,7 +472,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "phases",
         nargs="*",
-        help="quick, pp, pair, mixed, cache, branch, chat, chinese, sampled, stress, single-full, full or full-input",
+        help="quick, pp, pair, mixed, cache, branch, chat, chinese, sampled, stress, serial, single-full, full or full-input",
     )
     parser.add_argument("--tag", default=time.strftime("test-%Y%m%d-%H%M%S"))
     args = parser.parse_args()
@@ -486,6 +490,7 @@ if __name__ == "__main__":
         "chinese",
         "sampled",
         "stress",
+        "serial",
         "single-full",
         "full",
         "full-input",
