@@ -1076,8 +1076,28 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
-            // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            // MMVQ quantizes src1 into a pool buffer before the matmul writes.
+            bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            // The non-ID Q8 MMQ prefill path also finishes a separate
+            // quantization into the stream's scratch pool before launching
+            // its fused gate/up kernel. Allow that input alone to alias
+            // the output. This avoids switching between split-K and
+            // full-K reductions when a mask changes the arena layout.
+            static const bool shared_mmq = [] {
+                const char * v = getenv("H100_SHARED_MMQ");
+                return v && atoi(v) == 1;
+            }();
+            const auto * x = ffn_up->src[0];
+            const auto * y = ffn_up->src[1];
+            if (shared_mmq && !src1_quantized && ffn_up->op == GGML_OP_MUL_MAT &&
+                    x->type == GGML_TYPE_Q8_0 && x->ne[0] == 5120 && x->ne[1] == 512 && ggml_is_matrix(x) &&
+                    y == ffn_gate->src[1] && y->type == GGML_TYPE_F32 && ggml_is_matrix(y) && y->ne[1] >= 32 &&
+                    ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP &&
+                    ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
+                src1_quantized = ggml_cuda_should_fuse_mul_mat_q(glu->src[1], glu->src[0], glu);
+            }
+#endif
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
