@@ -279,6 +279,14 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
     }
 }
 
+static int h100_mask_tile_mode() {
+    static const int mode = [] {
+        const char * v = std::getenv("H100_MASK_TILE");
+        return v && (std::atoi(v) == 1 || std::atoi(v) == 2) ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
 static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context * mctx, int64_t keep_window) {
     const auto & output_pos = mctx->get_output_pos();
     if (!output_pos.empty()) {
@@ -708,6 +716,15 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             return v && atoi(v) == 1;
         }();
         const bool dual = n_stream == 2 && dual_enabled;
+        // The compressed causal mask is fully described by one boundary
+        // per query. Keep it virtual for the indexed attention path and
+        // materialize just one score chunk at a time.
+        ggml_tensor * bounds = nullptr;
+        if (h100_mask_tile_mode() && ci.visible && (n_stream == 1 || dual) &&
+                ggml_nelements(ci.visible) == nt && n_comp >= 512 && nt <= 65535 &&
+                ci.kq_mask->type == GGML_TYPE_F16 && sparse && cparams.flash_attn) {
+            bounds = ggml_reshape_4d(ctx0, ci.visible, 1, nt/n_stream, 1, n_stream);
+        }
         static const bool identity_top_k = [] {
             const char * v = getenv("H100_IDENTITY_TOPK");
             return v && atoi(v) == 1;
@@ -776,11 +793,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 };
                 ggml_tensor * qpart = iq;
                 ggml_tensor * wpart = iw;
-                ggml_tensor * mpart = ci.kq_mask;
                 if (parts > 1) {
                     qpart = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
                     wpart = rows(iw);
-                    mpart = rows(ci.kq_mask);
                 }
                 ggml_tensor * score = nullptr;
                 static const bool h100_candidates = [] {
@@ -791,24 +806,57 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     n_comp % 128 == 0 && n_comp >= 32768 && n_comp*nc < INT32_MAX-1024 &&
                     cand_sel->ne[0] == 2048 && n_idx_head == 32 && n_idx_embd == 128 &&
                     ik->type == GGML_TYPE_F16 && ggml_is_contiguous(iq);
-                if (selected) {
-                    // Score only the candidate blocks already chosen by the model.
-                    // Retain the original score layout and top-k implementation.
-                    ggml_tensor * selection = parts > 1 ? rows(cand_sel) : cand_sel;
-                    ggml_tensor * args[] = { qpart, ik, wpart, mpart, ggml_cont(ctx0, selection) };
-                    score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_comp, nc, 1, 1, args, 5,
-                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_candidates"));
-                } else if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, qpart, ik, wpart, mpart);
-                } else {
-                    ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
+                static const int index_mode = [] {
+                    const char * v = getenv("H100_INDEX_BOUNDS");
+                    const char * idx = getenv("H100_INDEXER");
+                    return v && idx && atoi(idx) == 1 ? atoi(v) : 0;
+                }();
+                const bool direct = bounds && (index_mode == 1 || index_mode == 2) && n_stream == 1 &&
+                    fused_idx && n_comp % 128 == 0 && n_comp*nc <= INT32_MAX-1024 &&
+                    n_idx_head == 32 && n_idx_embd == 128 && ik->type == GGML_TYPE_F16 &&
+                    ik->nb[2] % 16 == 0 && ik->nb[2]*n_comp <= INT32_MAX && ggml_is_contiguous(qpart);
+                ggml_tensor * selection = selected ? ggml_cont(ctx0, parts > 1 ? rows(cand_sel) : cand_sel) : nullptr;
+                if (!direct || index_mode == 2) {
+                    ggml_tensor * mpart = ci.kq_mask;
+                    if (bounds && parts > 1) {
+                        ggml_tensor * args[] = { ggml_cont(ctx0, rows(bounds)) };
+                        mpart = ggml_custom_4d(ctx0, GGML_TYPE_F16, n_comp, nc, 1, n_stream, args, 1,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_mask"));
+                    } else if (parts > 1) {
+                        mpart = rows(ci.kq_mask);
+                    }
+                    if (selected) {
+                        // Score only the candidate blocks already chosen by the model.
+                        // Retain the original score layout and top-k implementation.
+                        ggml_tensor * args[] = { qpart, ik, wpart, mpart, selection };
+                        score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_comp, nc, 1, 1, args, 5,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_candidates"));
+                    } else if (fused_idx) {
+                        score = ggml_lightning_indexer(ctx0, qpart, ik, wpart, mpart);
+                    } else {
+                        ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
-                    ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
-                    kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
-                    score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
-                    ggml_tensor * mask  = rows(ci.kq_mask);
-                    score = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)),
-                            mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
+                        ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
+                        kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
+                        score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
+                        ggml_tensor * mask  = rows(ci.kq_mask);
+                        score = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)),
+                                mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
+                    }
+                }
+                if (direct) {
+                    // Keep exact score and top-k layouts while avoiding an
+                    // expanded mask, including the candidate-only pass.
+                    ggml_tensor * args[6] = { qpart, ik, wpart, rows(bounds) };
+                    int count = 4;
+                    if (selection) {
+                        args[count++] = selection;
+                    }
+                    if (score) {
+                        args[count++] = score; // optional reference for bitwise validation
+                    }
+                    score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_comp, nc, 1, 1, args, count,
+                            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_bounds"));
                 }
                 cb(score, "idx_score", il);
 
@@ -960,12 +1008,23 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor *& rows = gather_k_of[{key, topk_src}];
                     ggml_tensor *& mask = gather_k_of[{key - 1, topk_src}];
                     if (!rows) {
-                        ggml_tensor * row_args[] = { slice(raw_mask), slice(ci.kq_mask), selection };
-                        rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, 768, nq, 1, 1, row_args, 3,
-                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
-                        ggml_tensor * mask_args[] = { slice(raw_mask), slice(ci.kq_mask), rows };
-                        mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, 768, 1, 1, nq, mask_args, 3,
-                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
+                        auto * raw = slice(raw_mask);
+                        const auto build = [&](ggml_tensor * comp, ggml_tensor * src, bool is_mask, ggml_tensor * ref) {
+                            ggml_tensor * args[] = { raw, comp, src, ref };
+                            return ggml_custom_4d(ctx0, is_mask ? GGML_TYPE_F16 : GGML_TYPE_I32,
+                                    768, is_mask ? 1 : nq, 1, is_mask ? nq : 1, args, ref ? 4 : 3,
+                                    nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dsv41_rows"));
+                        };
+                        ggml_tensor * ref_rows = nullptr;
+                        ggml_tensor * ref_mask = nullptr;
+                        if (bounds && h100_mask_tile_mode() == 2) {
+                            auto * full = slice(ci.kq_mask);
+                            ref_rows = build(full, selection, false, nullptr);
+                            ref_mask = build(full, ref_rows, true, nullptr);
+                        }
+                        auto * comp = slice(bounds ? bounds : ci.kq_mask);
+                        rows = build(comp, selection, false, ref_rows);
+                        mask = build(comp, rows, true, ref_mask);
                         cb(rows, "comp_attn_rows", il);
                         cb(mask, "comp_attn_mask", il);
                     }
@@ -1277,6 +1336,16 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
                 inp_dsv4_pruned->inp_csa.kq_mask = slice_4d(inp_dsv4->get_csa().kq_mask);
                 inp_dsv4_pruned->inp_hca.kq_mask = slice_4d(inp_dsv4->get_hca().kq_mask);
+                if (h100_mask_tile_mode()) {
+                    // Apply the identical suffix selection to the stream-major
+                    // boundaries. Keep the full mask view for unsupported paths.
+                    for (auto * comp : { &inp_dsv4_pruned->inp_csa, &inp_dsv4_pruned->inp_hca }) {
+                        if (comp->visible) {
+                            auto * all = ggml_reshape_4d(ctx0, comp->visible, 1, n_slice_tokens, 1, n_stream);
+                            comp->visible = ggml_reshape_1d(ctx0, slice_4d(all), n_rows);
+                        }
+                    }
+                }
 
                 inpL = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_view_4d(ctx0, inpL,
                         n_embd, hc, n_slice_rows, n_stream,

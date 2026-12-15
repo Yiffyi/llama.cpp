@@ -1,14 +1,16 @@
 #pragma once
 
+#include <type_traits>
+
 // Two queries reuse a tile of strided F16 index keys. Each warp computes
 // 32 heads x 32 keys. Use the same 16-head accumulation order as the regular
 // CUDA indexer. The staging area doubles as scratch for the warp transpose.
-template <bool precast, bool candidates = false>
+template <bool precast, bool candidates = false, bool bounded = false>
 static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer(
     const void * __restrict__ q,
     const char * __restrict__ k,
     const float * __restrict__ w,
-    const half * __restrict__ m,
+    const std::conditional_t<bounded, int32_t, half> * __restrict__ m,
     float * __restrict__ dst,
     int nt,
     int nk,
@@ -37,10 +39,17 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
     const int     xk  = kbase + r0 + lane;
     const int     ki  = candidates ? ids[t * 2048 + xk / 8] * 8 + xk % 8 : xk;
 
-    const bool valid = t < nt;
-    float      mask  = 0.0f;
+    const bool valid    = t < nt;
+    const auto get_mask = [&]() {
+        if constexpr (bounded) {
+            return ki < m[t] ? 0.0f : -INFINITY;
+        } else {
+            return __half2float(m[t * sm + ki]);
+        }
+    };
+    float mask = 0.0f;
     if constexpr (precast) {
-        mask = valid ? __half2float(m[t * sm + ki]) : -INFINITY;
+        mask = valid ? get_mask() : -INFINITY;
         if (__syncthreads_and(mask == -INFINITY)) {
             if (valid) {
                 dst[t * nk + ki] = -INFINITY;
@@ -129,7 +138,7 @@ static __global__ void __launch_bounds__(candidates ? 128 : 256, 3) h100_indexer
         score += v;
     }
     if constexpr (!precast) {
-        mask = __half2float(m[t * sm + ki]);
+        mask = get_mask();
     }
     dst[t * nk + ki] = score + mask;
 #else

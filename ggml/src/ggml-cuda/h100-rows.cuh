@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <type_traits>
+#include <vector>
+
 // The whole table fits a single top-k. Generate ascending row IDs on
 // each rank, without a floating point range or a host-side cast.
 static __global__ void h100_dsv41_all(int32_t * out) {
@@ -17,6 +21,7 @@ static void h100_all_forward(ggml_backend_cuda_context & ctx, ggml_tensor * op) 
 // One block per query; compact the raw window and the already sorted top-k
 // list in key order. The last padding lane carries the valid length, which
 // is also a valid row index. It is always masked before attention.
+template <bool bounds>
 static __global__ void h100_dsv41_rows(const uint16_t * raw,
                                        const uint16_t * comp,
                                        const int32_t *  sel,
@@ -32,7 +37,12 @@ static __global__ void h100_dsv41_rows(const uint16_t * raw,
     dst += t * 768;
     sel += t * 512;
     raw += t * raw_stride;
-    comp += t * comp_stride;
+    int end = nc;
+    if constexpr (bounds) {
+        end = reinterpret_cast<const int32_t *>(comp)[t];
+    } else {
+        comp += t * comp_stride;
+    }
     for (int k = i; k < 768; k += 256) {
         dst[k] = 0;
     }
@@ -41,11 +51,11 @@ static __global__ void h100_dsv41_rows(const uint16_t * raw,
     }
     __syncthreads();
     for (int start = 0; start < nr + 512; start += 256) {
-        const int  pos = start + i;
-        const int  idx = (pos >= nr && pos < nr + 512) ? sel[pos - nr] : -1;
-        const bool visible =
-            pos < nr ? raw[pos] != 0xfc00 :
-                       (idx >= 0 && idx < nc && comp[idx] != 0xfc00 && (pos == nr || sel[pos - nr - 1] != idx));
+        const int      pos      = start + i;
+        const int      idx      = (pos >= nr && pos < nr + 512) ? sel[pos - nr] : -1;
+        const bool     visible  = pos < nr ? raw[pos] != 0xfc00 :
+                                             (idx >= 0 && idx < end && (bounds || comp[idx] != 0xfc00) &&
+                                              (pos == nr || sel[pos - nr - 1] != idx));
         const unsigned bits     = __ballot_sync(0xffffffff, visible);
         const int      n_before = __popc(bits & ((1u << lane) - 1));
         if (lane == 0) {
@@ -85,6 +95,7 @@ static __global__ void h100_dsv41_rows(const uint16_t * raw,
     }
 }
 
+template <bool bounds>
 static __global__ void h100_dsv41_rows_mask(const uint16_t * raw,
                                             const uint16_t * comp,
                                             const int32_t *  rows,
@@ -97,6 +108,7 @@ static __global__ void h100_dsv41_rows_mask(const uint16_t * raw,
     const int pos     = rows[t * 768 + i];
     mask[t * 768 + i] = i >= rows[t * 768 + 767] ? 0xfc00 :
                         pos < nr                 ? raw[t * raw_stride + pos] :
+                        bounds                   ? 0 :
                                                    comp[t * comp_stride + pos - nr];
 }
 
@@ -128,10 +140,14 @@ static __global__ void h100_dsv41_select(const char *    raw,
 }
 
 static bool h100_rows_supported(const ggml_tensor * op) {
-    const auto *r = op->src[0], *c = op->src[1], *s = op->src[2];
-    return r && c && s && r->type == GGML_TYPE_F16 && c->type == GGML_TYPE_F16 && s->type == GGML_TYPE_I32 &&
+    const auto * r = op->src[0], *c = op->src[1], *s = op->src[2];
+    const bool   bounds = c && c->type == GGML_TYPE_I32 && c->ne[0] == 1 && ggml_is_contiguous(c);
+    const auto * ref    = op->src[3];
+    return r && c && s && r->type == GGML_TYPE_F16 && (bounds || c->type == GGML_TYPE_F16) &&
+           s->type == GGML_TYPE_I32 &&
+           (!ref || (ref->type == op->type && ggml_are_same_shape(ref, op) && ggml_is_contiguous(ref))) &&
            ggml_is_contiguous(s) && ggml_is_contiguous(op) && r->ne[1] == s->ne[1] && c->ne[1] == s->ne[1] &&
-           r->ne[0] + c->ne[0] > 640 && op->ne[0] == 768 &&
+           (bounds || r->ne[0] + c->ne[0] > 640) && op->ne[0] == 768 &&
            ((op->type == GGML_TYPE_I32 && s->ne[0] == 512 && op->ne[1] == s->ne[1]) ||
             (op->type == GGML_TYPE_F16 && s->ne[0] == 768 && op->ne[3] == s->ne[1]));
 }
@@ -139,12 +155,34 @@ static bool h100_rows_supported(const ggml_tensor * op) {
 static void h100_rows_forward(ggml_backend_cuda_context & ctx, ggml_tensor * op) {
     const auto *r = op->src[0], *c = op->src[1], *s = op->src[2];
     const auto *raw = (const uint16_t *) r->data, *comp = (const uint16_t *) c->data;
-    if (op->type == GGML_TYPE_I32) {
-        h100_dsv41_rows<<<s->ne[1], 256, 0, ctx.stream()>>>(raw, comp, (const int32_t *) s->data, (int32_t *) op->data,
-                                                            r->ne[0], c->ne[0], r->nb[1] / 2, c->nb[1] / 2);
+    const auto  launch = [&](auto mode) {
+        constexpr bool compact = decltype(mode)::value;
+        if (op->type == GGML_TYPE_I32) {
+            h100_dsv41_rows<compact><<<s->ne[1], 256, 0, ctx.stream()>>>(raw, comp, (const int32_t *) s->data,
+                                                                         (int32_t *) op->data, r->ne[0], c->ne[0],
+                                                                         r->nb[1] / 2, c->nb[1] / 2);
+        } else {
+            h100_dsv41_rows_mask<compact><<<dim3(3, s->ne[1]), 256, 0, ctx.stream()>>>(
+                raw, comp, (const int32_t *) s->data, (uint16_t *) op->data, r->ne[0], r->nb[1] / 2, c->nb[1] / 2);
+        }
+    };
+    if (c->type == GGML_TYPE_I32) {
+        launch(std::true_type{});
     } else {
-        h100_dsv41_rows_mask<<<dim3(3, s->ne[1]), 256, 0, ctx.stream()>>>(
-            raw, comp, (const int32_t *) s->data, (uint16_t *) op->data, r->ne[0], r->nb[1] / 2, c->nb[1] / 2);
+        launch(std::false_type{});
+    }
+    if (op->src[3]) {
+        cudaStreamCaptureStatus capture;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+        static std::atomic<int> checked{ 0 };
+        if (capture == cudaStreamCaptureStatusNone && checked++ < 480) {
+            std::vector<char> a(ggml_nbytes(op)), b(a.size());
+            CUDA_CHECK(cudaMemcpyAsync(a.data(), op->data, a.size(), cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaMemcpyAsync(b.data(), op->src[3]->data, b.size(), cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            GGML_ASSERT(a == b);
+            GGML_LOG_INFO("H100BOUNDS identical: n=%d bytes=%zu\n", int(s->ne[1]), a.size());
+        }
     }
 }
 

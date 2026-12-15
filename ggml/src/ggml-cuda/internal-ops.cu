@@ -784,6 +784,7 @@ static void h100_draft_join(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     { "ggml_internal_dspark_join", h100_draft_join_ok, h100_draft_join },
+    { "ggml_internal_dsv41_bounds", ggml_cuda_h100_bounds_supported, ggml_cuda_h100_bounds },
     { "ggml_internal_dsv41_candidates", ggml_cuda_h100_candidates_supported, ggml_cuda_h100_candidates },
     { "ggml_internal_dsv41_sort", h100_sort_supported, h100_sort_forward },
     { "ggml_internal_dsv41_all", h100_all_supported, h100_all_forward },
