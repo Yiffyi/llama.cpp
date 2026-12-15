@@ -61,7 +61,7 @@ On a writable share, add `--index` on the first copy to write `slices.json` next
 
 With `MODEL` and `DRAFT_MODEL` set, run `./serve.sh` for a single slot or `SLOTS=2 ./serve.sh` for occasional parallel requests. Use one server at a time. Override `SERVER` for an out-of-tree build. The wrapper binds to loopback on port 18091 with no authentication. It disables the web UI, network downloads and idle sleep. The first request initializes the compute graphs. On Linux the wrapper warms the mapped host lookup table as the model loads.
 
-Each slot has a budget of 278,528 tokens. A 262,144-token input including the template leaves 16,384 positions for output and further history. The server retains the active KV state, uses up to 32 GiB of RAM for displaced prefixes, and can keep up to 72 checkpoints per slot. Checkpoints follow batch boundaries. Reuse depends on identical token prefixes, including tool definitions, system text and reasoning settings. Prefixes are evicted under pressure and lost at shutdown.
+By default, each slot has a budget of 278,528 tokens. A 262,144-token input including the template leaves 16,384 positions for output and further history. The server retains the active KV state, uses up to 32 GiB of RAM for displaced prefixes, and can keep up to 72 checkpoints per slot. Checkpoints follow batch boundaries. Reuse depends on identical token prefixes, including tool definitions, system text and reasoning settings. Prefixes are evicted under pressure and lost at shutdown.
 
 ```bash
 curl -fsS http://127.0.0.1:18091/health
@@ -69,6 +69,16 @@ curl -fsS http://127.0.0.1:18091/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash-abliterated","messages":[{"role":"user","content":"What is 23+19?"}],"reasoning_effort":"none","temperature":0,"max_tokens":32,"cache_prompt":true}'
 ```
+
+### Single-slot 512K input
+
+To reserve 16,384 more positions beyond a 524,288-token input, stop the other server and run
+
+```bash
+SLOTS=1 CTX_PER_SLOT=540672 BATCH=32768 H100_KV_PAD=32768 H100_KV_PAD_TG=1048576 ./serve.sh
+```
+
+This configuration uses one slot on all four cards. Keep the microbatch at 2,048 and allow for template tokens in the input count. The larger logical batch can increase the replay cost of edits to earlier messages. In a test on four H100 SXMs, each GPU had about 1.3 GiB or more free after the long chat workloads. Check available memory when changing the context, server revision or device placement.
 
 ## Test the MXFP4 unpacker
 
@@ -106,11 +116,13 @@ H100_TOPK=2 ./build/bin/test-backend-ops test -b CUDA0 -o TOP_K
 
 ## Tuning for interactive sessions
 
-Both profiles use a 16,384-token logical batch and a microbatch of 2,048. With two slots, use `BATCH=12288 UBATCH=1536` if you need more memory headroom. Two long prompts arriving together can queue for prefill. The two-slot mode helps keep both conversations resident. A short interactive request can run while a long prompt is loading.
+The default single- and two-slot profiles use a 16,384-token logical batch and a microbatch of 2,048. With two slots, use `BATCH=12288 UBATCH=1536` if you need more memory headroom. Two long prompts arriving together can queue for prefill. The two-slot mode helps keep both conversations resident. A short interactive request can run while a long prompt is loading.
 
 The checkpoint step is a minimum. A 16,384-token batch still produces periodic checkpoints only at batch boundaries. To use finer checkpoints for frequent edits to earlier messages, try `BATCH=4096`. Check the cost of replay with `branches.py`. Increasing the batch size trades device memory and replay granularity for uninterrupted prompt throughput.
 
 By default, `H100_DECODE_CHECKPOINT=512` saves a rollback point after approximately every 512 committed tokens in a long DSpark answer. The actual boundary follows a verification block. A burst of long responses can evict earlier checkpoints. Set the value to zero to disable these extra saves. The prompt cache and its checkpoint budget are still controlled by the regular server options. A change to an earlier token may require replay even if the rendered text looks identical.
+
+`H100_SUBMIT=1` lets the caller and three host threads submit the four device subgraphs in parallel when creating and capturing graphs. Each thread submits work to a different CUDA backend. The caller waits for all submissions before enqueuing a collective. Replays use the original single-threaded submission. Use `H100_SUBMIT=0` to compare. The generic reduction allocates temporary buffers only when needed.
 
 ### Repeated chat turns
 
@@ -142,6 +154,8 @@ The target uses host sampling. `H100_VOCAB` partitions its Q8_0 output head acro
 On SM90, `H100_MXPP` uses an integer MMA kernel for the model's 32-column MXFP4 expert tiles. `H100_FA` keeps both halves of the compact K/V tensor in shared memory when the two tensors alias. These paths keep the original accumulation order for each eligible grid. Set either switch to 2 to run an in-process byte comparison on selected uncaptured launches. `H100_SIMD` uses AVX512F when available to accelerate the same greedy and top-k checks on the host. For a sampling cross-check, set `H100_VALIDATE_GREEDY=200 H100_PREFILTER_TOP_K=200` and run `python3 measure.py --tag verify chinese sampled`.
 
 The MXFP4 kernels decode four nibbles per register with two signed byte permutations. Each permutation returns the magnitudes for one sign and zero for the other. The conversion preserves both zeros. During prompt processing, the Q8 quantizer interleaves values 16 positions apart so the integer MMA consumes the original nibble order. No change to the weight files is needed.
+
+`H100_MX_J=48` selects wider expert tiles for at least 1,024 tokens on the equal split with 576-wide routed experts. It requires `H100_MX_WIDE=1` and `H100_MX_TRIM=1`. Set it to 32 to disable widening. The experimental value 80 also uses 80 columns for batches of at least 3,072. The default microbatch never uses that tile.
 
 `H100_MX_WIDE` uses aligned 16-byte transfers to stage four MXFP4 blocks at a time. `H100_MX_GATE` groups expert indices and quantizes the shared input once, then combines both routed projections and the clamped SwiGLU for full-K prefill tiles. Set `H100_MX_GATE=2 H100_MXPP=2` to compare selected gate, up and down outputs with the separate operations. Disable both MXFP4 paths with `H100_MX_GATE=0 H100_MXPP=0`.
 
@@ -181,6 +195,7 @@ python3 acceptance.py controlled --strict
 python3 summary.py "${RESULT_DIR:-/tmp/huihui-api-results}"/{mixed-prompts,sampled-prompts}.json
 python3 combined.py chat16 --rounds 2
 python3 combined.py chat256 -n 262144 --kinds code
+python3 followup.py chat-turns -n 262144 --rounds 24
 python3 branches.py forks
 python3 budget.py budget
 python3 offset.py offsets 3017 11119 19320 26884 34001 44780 57573 66109
@@ -188,6 +203,7 @@ python3 effort.py effort
 ```
 
 * `single.py` measures two short greedy prompts with a forced length of 256 tokens, then cold retrieval requests with 96 generated tokens. The long replay reuses the previous prefix. The three-key check only tests retrieval on these synthetic inputs.
+* `followup.py` builds a chat of the requested initial length, appends short turns, changes the ticket ID and checks the replies and prefix reuse. It reports the first-token median, p95 and maximum across the follow-ups.
 * `combined.py` times both phases of a single chat request with synthetic Chinese project logs, a natural stop or an output cap, and a cached follow-up. It inspects code syntax without executing generated code. Use `--temperature 0.7` to exercise sampling.
 * `acceptance.py` checks four constrained edits by Python syntax-tree comparison and four synthetic record extraction tasks by exact JSON values. It never runs generated code.
 * `summary.py` groups sequential results by workload, sampling temperature, reasoning effort and cache state. It sums the server's newly processed prompt tokens and the generation steps, excluding the first token of each response from decode. Use `--pair run1.json run2.json` for hash comparisons on the same ordered workload or `--json` for machine-readable output.
