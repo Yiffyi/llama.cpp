@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -1713,6 +1714,86 @@ struct args_set_input_attn_mask {
     bool block_uniform;
 };
 
+// Each run of consecutive positions intersects the causal SWA window in at most one interval.
+// Two runs cover a wrap in the ring buffer. Fall back for more fragmented layouts.
+template<typename T>
+static bool set_input_attn_mask_swa(const args_set_input_attn_mask & args, T * data, int64_t s) {
+    if (args.swa_type != LLAMA_SWA_TYPE_STANDARD || args.block_uniform || args.n_tps < 2) {
+        return false;
+    }
+
+    // For very wide masks (e.g. --swa-full), copying the first row and updating a few columns is faster.
+    if (args.n_kv > 16*(args.n_swa + args.n_tps)) {
+        return false;
+    }
+
+    const auto & ubatch = *args.ubatch;
+
+    const int64_t i0 = s*args.n_tps;
+    const int64_t i1 = i0 + args.n_tps;
+
+    const llama_seq_id seq_id = ubatch.seq_id[i0][0];
+    for (int64_t i = i0 + 1; i < i1; ++i) {
+        if (ubatch.seq_id[i][0] != seq_id) {
+            return false;
+        }
+    }
+
+    const auto & cells = args.v_cells.at(args.seq_to_stream[seq_id]);
+
+    const int32_t * rows = args.rows ? args.rows + s*args.n_kv : nullptr;
+
+    struct {
+        int64_t begin;
+        int64_t end;
+        int64_t offset; // position - mask column
+    } runs[2];
+
+    size_t n_runs = 0;
+
+    for (int64_t c = 0; c < args.n_kv; ++c) {
+        const int32_t j = rows ? rows[c] : (int32_t) c;
+        if (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+            continue;
+        }
+
+        const int64_t offset = cells.pos_get(j) - c;
+        if (n_runs > 0 && runs[n_runs - 1].end == c && runs[n_runs - 1].offset == offset) {
+            runs[n_runs - 1].end++;
+        } else {
+            if (n_runs == std::size(runs)) {
+                return false;
+            }
+            runs[n_runs++] = { c, c + 1, offset };
+        }
+    }
+
+    const T mask_keep = llama_cast<T>(0.0f);
+    const T mask_drop = llama_cast<T>(-INFINITY);
+
+    for (int64_t i = i0; i < i1; ++i) {
+        T * row = data + i*args.n_kv;
+
+        int64_t c = 0;
+        for (size_t r = 0; r < n_runs; ++r) {
+            const auto & run = runs[r];
+
+            const int64_t end = ubatch.pos[i] - run.offset + 1;
+            const int64_t lo  = std::max(run.begin, end - (llama_pos) args.n_swa);
+            const int64_t hi  = std::min(run.end,   end);
+
+            if (lo < hi) {
+                std::fill(row + c,  row + lo, mask_drop);
+                std::fill(row + lo, row + hi, mask_keep);
+                c = hi;
+            }
+        }
+        std::fill(row + c, row + args.n_kv, mask_drop);
+    }
+
+    return true;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1749,6 +1830,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
+        if (causal && swa && !is_2d && !alibi && set_input_attn_mask_swa(args, data, s)) {
+            continue;
+        }
+
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
