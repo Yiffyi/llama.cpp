@@ -80,6 +80,14 @@ On SM90, `H100_MXPP` uses an integer MMA kernel for the model's 32-column MXFP4 
 
 `H100_MX_WIDE` uses aligned 16-byte transfers to stage four MXFP4 blocks at a time. `H100_MX_GATE` groups expert indices and quantizes the shared input once, then combines both routed projections and the clamped SwiGLU for full-K prefill tiles. Set `H100_MX_GATE=2 H100_MXPP=2` to compare selected gate, up and down outputs with the separate operations. Disable both MXFP4 paths with `H100_MX_GATE=0 H100_MXPP=0`.
 
+`H100_GROUP_DOWN` lets up to three positions share a routed expert's 576-wide down projection. A warp interleaves eight output rows and preserves the FP32 shuffle tree. `H100_MX_TRIM` skips unused groups of eight columns in a partially filled prefill tile. Use `H100_MMVQ=2` for the in-process decode comparison. `H100_MX_GATE=2 H100_MXPP=2` checks a sample of the prefill tiles.
+
+`H100_SHARED_MMQ` allows the shared expert's quantized activation to outlive its full-precision input during a fused Q8 projection. `H100_WEIGHTED` rounds each router product before adding it to the six-way FP32 sum during prefill. This keeps changes in scratch allocation from silently switching these reductions. Enabling these options can change generated text relative to an older profile.
+
+`H100_MASK_TILE` uses one causal boundary per query for indexed attention. `H100_INDEX_BOUNDS` also lets the one-stream indexer read those boundaries directly. On a 278,528-token slot with 2,048-token microbatches these options freed about 816 MiB per rank after a long request. `H100_MASK_TILE=2 H100_INDEX_BOUNDS=2` checks row lists, attention masks and index scores against expanded masks. This diagnostic needs extra memory.
+
+`H100_TOPK` selects IDs in one thread block per query for common widths and scans wide radix histograms in parallel. It uses the existing ordered float keys and resolves ties by ascending column ID. `H100_TOPK=2` compares selected sets with the reference radix implementation on uncaptured launches.
+
 `H100_SORT` sorts 512 selected row IDs per query directly in integer registers and shared memory. `H100_BLOCK_F32` distributes the three-query mix projection over more blocks and reuses router weights. Set either variable to 2 to run in-process comparisons with the original kernels on uncaptured launches.
 
 `H100_FA64` gathers the original and compressed K/V rows directly into shared memory on 132-SM Hopper GPUs. It applies to 512-wide attention with up to six query positions, 16 local heads and a shared selection mask. Set it to 2 to compare selected outputs byte for byte with the explicit gather and ordinary attention. The shorter attention path leaves both KV caches and the checkpoint format unchanged.
