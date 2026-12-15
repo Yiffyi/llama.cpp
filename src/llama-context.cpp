@@ -811,12 +811,9 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
-    sched_inject.reset();
-    gf_verify.reset();
-    sched_short.reset();
-    gf_short.reset();
-    gf_inject_active = nullptr;
-    gf_short_active = nullptr;
+    for (auto & graph : spec_graphs) {
+        graph = {};
+    }
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -827,7 +824,7 @@ void llama_context::sched_new(const sched_params & params) {
 }
 
 // A DSpark injection may use the entire microbatch, but its graph is
-// allocated on sched_inject. The token graph on the main scheduler needs
+// allocated on its own scheduler. The token graph on the main scheduler needs
 // at most a block per sequence. Avoid reserving a full vocabulary join
 // for every feature row. This only changes preallocation, not batch limits.
 static uint32_t reserve_graph_tokens(const llama_model & model, const llama_cparams & cp) {
@@ -863,8 +860,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
-    gf_inject_active = nullptr;
-    gf_short_active = nullptr;
+    invalidate_spec_graphs();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1120,8 +1116,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
-        gf_inject_active = nullptr;
-        gf_short_active = nullptr;
+        invalidate_spec_graphs();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2653,30 +2648,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const char * v = getenv("H100_DRAFT_SCHED");
             return v && atoi(v) == 1;
         }();
-        struct scheduler_scope {
-            llama_context * ctx;
-            bool small;
-            bool outputs;
-            void swap() {
-                if (ctx) {
-                    if (ctx->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-                        ggml_backend_meta_swap_inject(ctx->backend_from_dev(ctx->model.dev_output()), small ? 2 : 1);
-                    }
-                    if (small) {
-                        ctx->sched.swap(ctx->sched_short);
-                        ctx->gf_short.swap(ctx->gf_res_prev[outputs]);
-                        std::swap(ctx->gf_res_prev_active, ctx->gf_short_active);
-                    } else {
-                        ctx->sched.swap(ctx->sched_inject);
-                        if (outputs) {
-                            ctx->gf_verify.swap(ctx->gf_res_prev[1]);
-                        }
-                        std::swap(ctx->gf_res_prev_active, ctx->gf_inject_active);
-                    }
-                }
-            }
-            ~scheduler_scope() { swap(); }
-        };
         const bool inject = split_draft && cparams.ctx_other && model.arch == LLM_ARCH_DFLASH &&
                 n_outputs == 0 && (ubatch.embd || ubatch.embd_row) && !cparams.pipeline_parallel;
         static const bool separate_verify = [] {
@@ -2686,16 +2657,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool verify = separate_verify && model.arch == LLM_ARCH_DEEPSEEK41 &&
                 ubatch.n_seqs == 1 && ubatch.n_tokens == 6 && n_outputs == 6 &&
                 !ubatch.embd && !cparams.pipeline_parallel && !sched_params_cur.parallel;
-        if (verify && !gf_verify) {
-            gf_verify = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
-        }
-        if ((inject || verify) && !sched_inject) {
-            sched_inject.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
-                    backend_ptrs.size(), sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
-            GGML_ASSERT(sched_inject);
-            ggml_backend_sched_set_copy_callback(sched_inject.get(), sched_copy_experts, this);
-            ggml_backend_sched_set_realloc_callback(sched_inject.get(), sched_graph_realloc, this);
-        }
         static const bool short_verify = [] {
             const char * v = getenv("H100_SHORT_VERIFY");
             return v && std::atoi(v) == 2;
@@ -2704,15 +2665,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool small = short_verify && ubatch.n_tokens == 3 && ubatch.n_seqs == 1 &&
                 !cparams.pipeline_parallel && !sched_params_cur.parallel &&
                 (inject || (separate_verify && model.arch == LLM_ARCH_DEEPSEEK41 && n_outputs == 3 && !ubatch.embd));
-        if (small && (!sched_short || !gf_short)) {
-            sched_short.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
+        // The KV views of two different sequences have different offsets.
+        // Preserve one verification graph for each width and slot instead of
+        // rebuilding all tensor-parallel splits when the idle slot alternates.
+        static const int per_slot = [] {
+            const char * v = getenv("H100_SLOT_GRAPHS");
+            return v ? std::atoi(v) : 0;
+        }();
+        const bool second = per_slot && cparams.n_seq_max == 2 && ubatch.n_seqs == 1 &&
+                ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == 1;
+        const bool split_inject = per_slot == 2 && inject && (small || ubatch.n_tokens == 6);
+        // The primary proposal stays on the main scheduler. Leave larger
+        // prompt injections on a shared allocation regardless of slot.
+        const bool proposal = second && per_slot == 2 && model.arch == LLM_ARCH_DFLASH &&
+                split_draft && cparams.ctx_other && ubatch.n_tokens == 5 && n_outputs > 0 &&
+                !cparams.pipeline_parallel && !sched_params_cur.parallel;
+        // A recurrent checkpoint is normally four tokens before the end
+        // of a prompt. These passes return only the final logit row.
+        static const bool tail_enabled = [] {
+            const char * v = getenv("H100_TAIL_GRAPH");
+            return v && std::atoi(v) == 1;
+        }();
+        const bool tail = tail_enabled && separate_verify && model.arch == LLM_ARCH_DEEPSEEK41 &&
+                ubatch.n_seqs == 1 && ubatch.n_tokens == 4 && n_outputs == 1 &&
+                !ubatch.embd && !cparams.pipeline_parallel && !sched_params_cur.parallel;
+        static_assert(std::tuple_size<decltype(spec_graphs)>::value <= ggml_meta_aux_graphs);
+        const int pair = second && (!inject || split_inject) ? 2 : 0;
+        const int bank = tail ? (second ? 5 : 4) : proposal ? 4 : pair + (small ? 1 : 0);
+        const bool isolated = small || inject || verify || proposal || tail;
+        auto & graph = spec_graphs[bank];
+        if (isolated && !graph.sched) {
+            graph.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
                     backend_ptrs.size(), sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
-            GGML_ASSERT(sched_short);
-            ggml_backend_sched_set_copy_callback(sched_short.get(), sched_copy_experts, this);
-            ggml_backend_sched_set_realloc_callback(sched_short.get(), sched_graph_realloc, this);
-            gf_short = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+            GGML_ASSERT(graph.sched);
+            ggml_backend_sched_set_copy_callback(graph.sched.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(graph.sched.get(), sched_graph_realloc, this);
+            graph.result = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
         }
-        scheduler_scope scope { (small || inject || verify) ? this : nullptr, small, n_outputs > 0 };
+        struct scheduler_scope {
+            llama_context * ctx;
+            int bank;
+            bool outputs;
+            void swap() {
+                if (ctx) {
+                    if (ctx->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                        ggml_backend_meta_swap_inject(ctx->backend_from_dev(ctx->model.dev_output()), bank + 1);
+                    }
+                    auto & graph = ctx->spec_graphs[bank];
+                    ctx->sched.swap(graph.sched);
+                    ctx->gf_res_prev[outputs].swap(graph.result);
+                    std::swap(ctx->gf_res_prev_active, graph.active);
+                }
+            }
+            ~scheduler_scope() { swap(); }
+        };
+        scheduler_scope scope { isolated ? this : nullptr, bank, n_outputs > 0 };
         scope.swap();
 
         ggml_status status;
@@ -3409,8 +3416,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
-    gf_inject_active = nullptr;
-    gf_short_active = nullptr;
+    invalidate_spec_graphs();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4728,8 +4734,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
-            gf_inject_active = nullptr;
-            gf_short_active = nullptr;
+            invalidate_spec_graphs();
             res->reset();
 
             auto * gf = model.build_graph(gparams);

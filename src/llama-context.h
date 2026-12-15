@@ -409,14 +409,20 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
-    // Optional separate graph allocation for DSpark injection (no logits).
-    ggml_backend_sched_ptr sched_inject;
-    llm_graph_result * gf_inject_active = nullptr;
-    llm_graph_result_ptr gf_verify;
+    // Optional DSpark injection and verification schedulers. Each graph
+    // needs its own metadata and allocation while sharing backend streams.
+    struct spec_graph {
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr result;
+        llm_graph_result * active = nullptr;
+    };
+    std::array<spec_graph, 6> spec_graphs;
 
-    ggml_backend_sched_ptr sched_short;
-    llm_graph_result_ptr gf_short;
-    llm_graph_result * gf_short_active = nullptr;
+    void invalidate_spec_graphs() {
+        for (auto & graph : spec_graphs) {
+            graph.active = nullptr;
+        }
+    }
 
     sched_params sched_params_cur;
 

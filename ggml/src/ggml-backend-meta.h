@@ -6,6 +6,9 @@
 bool ggml_backend_meta_can_async_input(const ggml_tensor * tensor);
 bool ggml_backend_meta_pack_input(ggml_backend_t backend, int n, ggml_tensor * const * src, ggml_tensor * const * dst);
 
+// Two verification or injection widths per sequence and at most one
+// additional graph per sequence. The normal scheduler uses slot zero.
+static constexpr int ggml_meta_aux_graphs = 6;
 GGML_API void ggml_backend_meta_swap_inject(ggml_backend_t backend, int slot);
 
 // Obtain a local backend able to write a compact batch of target features.

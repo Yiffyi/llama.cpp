@@ -440,9 +440,11 @@ struct ggml_backend_meta_buffer_context {
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[6];
-    int index[3] = {0, 2, 4};
-    int next[3]  = {0, 2, 4};
+    // Reserve a rotating pair of containers for each independent graph.
+    // Containers other than the normal pair are allocated on first use.
+    ggml_backend_meta_simple_tensor_container stc_compute[2*(1 + ggml_meta_aux_graphs)];
+    int index[1 + ggml_meta_aux_graphs];
+    int next[1 + ggml_meta_aux_graphs];
     int bank() const { return stc_static.simple_tensors.empty() ? 0 : meta_graph_slot; }
     ggml_backend_meta_simple_tensor_container & compute(int i) {
         auto & sc = stc_compute[i];
@@ -468,6 +470,9 @@ struct ggml_backend_meta_buffer_context {
             ggml_backend_meta_simple_tensor_container & stc_compute_1,
             const std::vector<ggml_backend_buffer_t> & bufs)
             : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
+        for (int b = 0; b <= ggml_meta_aux_graphs; ++b) {
+            index[b] = next[b] = 2*b;
+        }
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -2192,7 +2197,7 @@ struct ggml_backend_meta_graph {
 struct ggml_backend_meta_context : ggml_backend_meta_graph {
     std::string                 name;
     ggml_backend_buffer_ptr     input_pack;
-    std::unique_ptr<ggml_backend_meta_graph> injected[2];
+    std::unique_ptr<ggml_backend_meta_graph> injected[ggml_meta_aux_graphs];
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
@@ -2246,7 +2251,7 @@ struct ggml_backend_meta_context : ggml_backend_meta_graph {
 void ggml_backend_meta_swap_inject(ggml_backend_t backend, int slot) {
     GGML_ASSERT(backend && ggml_backend_is_meta(backend));
     auto * ctx = (ggml_backend_meta_context *) backend->context;
-    GGML_ASSERT((slot == 1 || slot == 2) && (meta_graph_slot == 0 || meta_graph_slot == slot));
+    GGML_ASSERT(slot >= 1 && slot <= ggml_meta_aux_graphs && (meta_graph_slot == 0 || meta_graph_slot == slot));
     auto & state = ctx->injected[slot-1];
     if (!state) {
         state.reset(new ggml_backend_meta_graph());
