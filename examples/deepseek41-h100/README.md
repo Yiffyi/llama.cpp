@@ -70,6 +70,16 @@ curl -fsS http://127.0.0.1:18091/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-abliterated","messages":[{"role":"user","content":"What is 23+19?"}],"reasoning_effort":"none","temperature":0,"max_tokens":32,"cache_prompt":true}'
 ```
 
+## Test the MXFP4 unpacker
+
+From the repository root, test both byte orders against all 32-bit inputs. The test uses one GPU and no model files.
+
+```bash
+nvcc -std=c++17 -O3 -arch=sm_90 -Iggml/include -Iggml/src/ggml-cuda \
+    examples/deepseek41-h100/test-fp4.cu -o build/test-fp4
+./build/test-fp4
+```
+
 ## Test the CUDA top-k kernels
 
 Configure the build above with `-DLLAMA_BUILD_TESTS=ON` and run from the repository root on an idle GPU. The tests include tied scores, infinities, 512-key selections and 2,048-block selections. Diagnostic mode compares the IDs selected by both GPU paths before the backend test checks against its reference.
@@ -99,6 +109,8 @@ The wrapper uses `DRAFT_LAYOUT=tensor`. The target divides each routed MXFP4 int
 The target uses host sampling. `H100_VOCAB` partitions its Q8_0 output head across the four ranks. `H100_DRAFT_IDS` limits the transfer from the separate greedy draft sampler to the selected IDs. `H100_ASYNC_INPUT` queues mirrored input copies on each GPU before synchronizing the split. `H100_SWA_MASK` fills short sliding windows by contiguous position intervals. `H100_VEC8` and `H100_Q8` specialize the narrow Q8_0 verification steps. For debugging, set either Q8_0 switch or the window mask switch to 2 to compare outputs with its original implementation on real requests. Diagnostic runs include extra work and should be timed separately.
 
 On SM90, `H100_MXPP` uses an integer MMA kernel for the model's 32-column MXFP4 expert tiles. `H100_FA` keeps both halves of the compact K/V tensor in shared memory when the two tensors alias. These paths keep the original accumulation order for each eligible grid. Set either switch to 2 to run an in-process byte comparison on selected uncaptured launches. `H100_SIMD` uses AVX512F when available to accelerate the same greedy and top-k checks on the host. For a sampling cross-check, set `H100_VALIDATE_GREEDY=200 H100_PREFILTER_TOP_K=200` and run `python3 measure.py --tag verify chinese sampled`.
+
+The MXFP4 kernels decode four nibbles per register with two signed byte permutations. Each permutation returns the magnitudes for one sign and zero for the other. The conversion preserves both zeros. During prompt processing, the Q8 quantizer interleaves values 16 positions apart so the integer MMA consumes the original nibble order. No change to the weight files is needed.
 
 `H100_MX_WIDE` uses aligned 16-byte transfers to stage four MXFP4 blocks at a time. `H100_MX_GATE` groups expert indices and quantizes the shared input once, then combines both routed projections and the clamped SwiGLU for full-K prefill tiles. Set `H100_MX_GATE=2 H100_MXPP=2` to compare selected gate, up and down outputs with the separate operations. Disable both MXFP4 paths with `H100_MX_GATE=0 H100_MXPP=0`.
 
