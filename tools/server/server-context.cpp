@@ -1162,6 +1162,7 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
     int decode_rounds_before_prefill = 0;
+    int decode_round = 0;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -3968,8 +3969,39 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // Two independent DSpark streams can have different verification
+        // widths. On a model with separate per-slot graphs, interleave
+        // bounded groups of complete steps to keep both capture shapes hot.
+        // Admission and prompt scheduling remain unchanged.
+        static const int quantum = [] {
+            const char * v = getenv("H100_DECODE_QUANTUM");
+            return v ? std::clamp(atoi(v), 0, 16) : 0;
+        }();
+        server_slot * deferred = nullptr;
+        const auto eligible = [](const server_slot & s) {
+            return s.state == SLOT_STATE_GENERATING && s.task && s.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                s.can_speculate() && !s.task->is_parent() && !s.task->is_child() && !s.task->tokens.has_mtmd &&
+                !s.audio_stream && s.spec_draft.empty() && s.spec_i_batch.empty() && s.i_batch == -1;
+        };
+        if (quantum && spec && slots.size() == 2 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                eligible(slots[0]) && eligible(slots[1]) &&
+                std::count(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) == 1 &&
+                std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_NONE;
+                })) {
+            deferred = &slots[decode_round < quantum ? 1 : 0];
+            common_speculative_get_draft_params(spec.get(), deferred->id).drafting = false;
+            decode_round = (decode_round + 1) % (2 * quantum);
+        } else {
+            decode_round = 0;
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
+            if (&slot == deferred) {
+                return;
+            }
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
