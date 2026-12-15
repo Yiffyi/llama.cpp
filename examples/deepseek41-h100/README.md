@@ -97,6 +97,12 @@ The checkpoint step is a minimum. A 16,384-token batch still produces periodic c
 
 By default, `H100_DECODE_CHECKPOINT=512` saves a rollback point after approximately every 512 committed tokens in a long DSpark answer. The actual boundary follows a verification block. A burst of long responses can evict earlier checkpoints. Set the value to zero to disable these extra saves. The prompt cache and its checkpoint budget are still controlled by the regular server options. A change to an earlier token may require replay even if the rendered text looks identical.
 
+### Repeated chat turns
+
+For trusted local sessions, `H100_BPE_CACHE_MIB=32` keeps up to 32 MiB of raw text and token IDs in host memory per vocabulary, plus container overhead. It retains up to 512 fragments in least-recently-used order. Only complete matching JoyAI BPE fragments of at least 2 KiB are eligible after special-token handling. A single byte difference causes that fragment to be tokenized again. This cache is shared across requests and works independently of `cache_prompt`. Set the variable to zero and restart the process to disable it and clear its contents. Avoid using it on a multi-tenant endpoint.
+
+`H100_SAMPLER_WINDOW=1` initializes the standard text sampler from the longer of its previous-token buffer and repetition penalty window. Active DRY, custom chains, backend sampling and multimodal prompts keep the original replay path. `H100_CHAT_BRANCH=1` skips an extra state backup when a new chat prompt contains the previous reply as byte-identical text with different token boundaries. The actual rollback point still uses token IDs. An edit can require replay from the last matching checkpoint.
+
 ### Draft and verification
 
 The wrapper uses `DRAFT_LAYOUT=tensor`. The target divides each routed MXFP4 intermediate dimension into four equal 576-element partitions. The draft runs on the same four GPUs. Its Q8_0 output projection computes 32,320 logits per device. The ranks combine disjoint slices in FP32 before the Markov head and greedy sampling. Keep all four ranks in the same order and use the equal split in the wrapper. `DRAFT_LAYOUT=single` places the standalone draft on CUDA3 and assigns fewer target expert rows to that device. Free memory differs between the layouts.
@@ -105,6 +111,10 @@ The wrapper uses `DRAFT_LAYOUT=tensor`. The target divides each routed MXFP4 int
 * `H100_SHORT_VERIFY=2` keeps two proposals if the third confidence score is below `H100_CONF_CUT` (default 0.60). Otherwise it keeps all five. This applies to the anchor-first greedy DSpark draft with no Markov-context rejection path and zero minimum confidence. Set `H100_SHORT_VERIFY=0` to always request the full block. Changing the block size can change numerical rounding and the generated text.
 * `H100_VERIFY_SCHED` keeps separate graphs for short and full blocks. With `H100_DRAFT_SCHED` and `H100_DRAFT_RESERVE`, the proposal graph reserves enough space for one block per slot. The separate injection graph still accepts microbatches of 256 rows.
 * `H100_GROUP_GATE` reuses packed MXFP4 rows when several positions select the same expert. `H100_MMQ4` extends fast paths to small verification widths. It can change the reduction order for Q8_0. To compare against the original narrow dispatch set `H100_MMQ4=0`.
+
+`H100_SHORT_GRAPH=1` recognizes both verification widths and the sharded output head. `H100_GRAPH_KEY=1` gives repeated verification subgraphs their own keys in the scheduler arena. Graph changes still trigger the regular pointer, shape and stride checks. `H100_GRAPH_KEEP=120` raises the eviction threshold during continuous activity from 10 seconds to 120 seconds. Evicting a CUDA graph leaves the model's KV cache intact.
+
+For these slot sizes, `H100_KV_PAD_TG=524288` keeps compressed-attention shapes stable through a full conversation. The padded width is capped at the allocated cache capacity. Only batches of up to eight queries use the large bucket. `H100_SKIP_PADDED=1` lets the bounded indexer skip completely masked tiles. Warm up both verification shapes before measuring short requests.
 
 ### Kernel and loading options
 
@@ -163,6 +173,7 @@ python3 effort.py effort
 * `acceptance.py` checks four constrained edits by Python syntax-tree comparison and four synthetic record extraction tasks by exact JSON values. It never runs generated code.
 * `summary.py` groups sequential results by workload, sampling temperature, reasoning effort and cache state. It sums the server's newly processed prompt tokens and the generation steps, excluding the first token of each response from decode. Use `--pair run1.json run2.json` for hash comparisons on the same ordered workload or `--json` for machine-readable output.
 * `python3 edit_answer.py edits --step 512` submits the original token IDs up to three edit points inside a long answer, verifies the project ID and checks the replay length. Omit `--step` to measure the baseline without enforcing an interval.
+* Run `python3 cache_paths.py baseline` with host-side caches disabled, then restart with the above cache settings and run `python3 cache_paths.py cached --reference baseline` in the same result directory. This checks token IDs, concurrent tokenization and nine sampler configurations.
 * `budget.py` checks the exact output count and agreement with a longer greedy answer for 22 small budgets. `offset.py` exercises cache reuse across unaligned boundaries. `effort.py` inspects the template's reasoning markers.
 * `python3 isolation.py isolated` requires two slots. It uses different verification codes in each slot, repeats the equal-length requests with caching, and then switches the two prompts between slots. It flags wrong or missing codes, incorrect lengths, unexpected slot assignment and missed cache hits.
 * For two slots, try `python3 latency.py short`, `python3 measure.py --tag concurrent stress mixed full-input` and then `python3 resume.py recovery 262144` on the same server. The last command expects the two long prompts from `full-input` to be cached. The second prompt's server timings may include scheduling delays.
