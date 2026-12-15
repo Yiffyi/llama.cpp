@@ -44,6 +44,19 @@ sha256sum "$DRAFT_MODEL"
 
 The tested draft had SHA-256 `1894bc311f66f248e49eec8130e27583bcb81b937e6e12e809de29ebd5bf0f20`.
 
+## Optional parallel staging
+
+`stage-model.py` copies a single directory of GGUFs using 16 workers and 512 MiB slices by default. On Linux with Python 3.12, point it at a trusted directory containing a `SHA256SUMS` file for the GGUFs. The file uses the standard `sha256sum *.gguf` format with bare filenames. Use separate source and destination directories. The tool atomically replaces a mismatched destination file after verification. Use a dedicated destination.
+
+```bash
+# Run from examples/deepseek41-h100.
+python3 stage-model.py --source /shared/weights --dest /data/UD-Q4_K_XL -j 16
+python3 stage-model.py --source /shared/drafts --dest /data/dspark -j 16
+python3 test-stage-model.py
+```
+
+On a writable share, add `--index` on the first copy to write `slices.json` next to `SHA256SUMS` after checking the full SHA-256 hashes. Later copies verify each slice against this trusted index and resume incomplete files. A normal restart skips files whose recorded local metadata is unchanged. Add `--verify` for a complete reread. The script does not download files or issue a system-wide sync.
+
 ## Serve locally
 
 With `MODEL` and `DRAFT_MODEL` set, run `./serve.sh` for a single slot or `SLOTS=2 ./serve.sh` for occasional parallel requests. Use one server at a time. Override `SERVER` for an out-of-tree build. The wrapper binds to loopback on port 18091 with no authentication. It disables the web UI, network downloads and idle sleep. The first request initializes the compute graphs. On Linux the wrapper warms the mapped host lookup table as the model loads.
@@ -55,6 +68,15 @@ curl -fsS http://127.0.0.1:18091/health
 curl -fsS http://127.0.0.1:18091/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash-abliterated","messages":[{"role":"user","content":"What is 23+19?"}],"reasoning_effort":"none","temperature":0,"max_tokens":32,"cache_prompt":true}'
+```
+
+## Test the CUDA top-k kernels
+
+Configure the build above with `-DLLAMA_BUILD_TESTS=ON` and run from the repository root on an idle GPU. The tests include tied scores, infinities, 512-key selections and 2,048-block selections. Diagnostic mode compares the IDs selected by both GPU paths before the backend test checks against its reference.
+
+```bash
+cmake --build build --target test-backend-ops -j 8
+H100_TOPK=2 ./build/bin/test-backend-ops test -b CUDA0 -o TOP_K
 ```
 
 ## Tuning for interactive sessions
