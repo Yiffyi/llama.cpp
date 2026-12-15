@@ -1,5 +1,8 @@
 #include "quantize.cuh"
 #include "convert.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-fp4.cuh"
+#endif
 #include <cstdint>
 
 // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
@@ -581,7 +584,7 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
 }
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
+template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter, bool mxpp = false>
 static __global__ void quantize_mmq_q8_1(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -648,6 +651,20 @@ static __global__ void quantize_mmq_q8_1(
         sum = d * float(sum_q);
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (mxpp) {
+        // A pair of MXFP4 nibbles represents weights 16 places apart.
+        // Interleave their activations once per Q8 block and share the
+        // result across every output row and every downstream expert.
+        static_assert(ds_layout == MMQ_Q8_1_DS_LAYOUT_D4);
+        uint32_t word;
+        ggml_cuda_memcpy_1<4>(&word, &q);
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, word, 4);
+        const uint32_t interleaved = (iqs & 16) ? __byte_perm(other, word, 0x7362) : __byte_perm(word, other, 0x5140);
+        ggml_cuda_memcpy_1<4>(&q, &interleaved);
+    }
+#endif
+
     // write the block once (normal) or to each of the token's compact rows (scatter)
     const int nwrite = scatter ? n_expert_used : 1;
 #pragma unroll
@@ -692,6 +709,26 @@ static void quantize_launch_typed(const void * x, const ggml_type type_src1, con
         launch((const float *) x);
     }
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_h100_mxpp_quant(const void * x, ggml_type type, const int32_t * ids, void * dst, int k,
+                               int64_t stride, int padded, int rows, int slots, cudaStream_t stream) {
+    constexpr int threads = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
+    static_assert(threads % 32 == 0);
+    GGML_ASSERT(k % 4 == 0 && padded % QK8_1_MMQ == 0 && (!slots || rows % slots == 0));
+    const dim3 grid(slots ? rows/slots : rows, (padded + 4*threads - 1)/(4*threads));
+    quantize_launch_typed(x, type, [&](auto * src) {
+        using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(src)>>;
+        if (slots) {
+            quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, true, true><<<grid, threads, 0, stream>>>(
+                src, ids, dst, k, 0, stride, 0, padded, rows, 1, slots);
+        } else {
+            quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, false, true><<<grid, threads, 0, stream>>>(
+                src, ids, dst, k, stride, 0, 0, padded, rows, 1, 0);
+        }
+    });
+}
+#endif
 
 template <typename src_t>
 static void quantize_row_q8_1_cuda(

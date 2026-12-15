@@ -1,4 +1,5 @@
 #pragma once
+#include "h100-fp4.cuh"
 
 // In an MXFP4 block the scale precedes 16 bytes of nibbles. Use three
 // aligned words per half-block. The starting word is the one containing
@@ -12,8 +13,8 @@ static __device__ __forceinline__ void h100_unpack_weight(const block_mxfp4 * bl
     const uintptr_t  off   = (uintptr_t) block + 8 * p;
     const uint32_t * w     = (const uint32_t *) (off & ~uintptr_t(3));
     const int        shift = 8 * ((off & 3) + 1);
-    a                      = get_int_from_table_16(__funnelshift_rc(w[0], w[1], shift), kvalues_mxfp4);
-    b                      = get_int_from_table_16(__funnelshift_rc(w[1], w[2], shift), kvalues_mxfp4);
+    a                      = h100_fp4_decode8(__funnelshift_rc(w[0], w[1], shift));
+    b                      = h100_fp4_decode8(__funnelshift_rc(w[1], w[2], shift));
     d                      = ggml_cuda_e8m0_to_fp32(block->e) * 0.5f;
 }
 

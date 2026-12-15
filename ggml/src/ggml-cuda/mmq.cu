@@ -370,7 +370,7 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne12_flat = 1;
     const int64_t ne13_flat = 1;
 
-    {
+    const auto quantize_generic = [&]() {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
@@ -393,7 +393,7 @@ void ggml_cuda_mul_mat_q(
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         }
         CUDA_CHECK(cudaGetLastError());
-    }
+    };
 
     static_assert(QK_FP4_MMQ == 8 * QK_MXFP4, "QK_FP4_MMQ needs to be 8 * QK_MXFP4");
     const int64_t s12 = use_native_fp4 ? ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
@@ -440,9 +440,13 @@ void ggml_cuda_mul_mat_q(
                 CUDA_CHECK(cudaMalloc(&out, ggml_nbytes(dst)));
                 CUDA_CHECK(cudaMemcpyAsync(out, dst_d, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, stream));
             }
+            ggml_cuda_h100_mxpp_quant(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), ne10,
+                src1->nb[dedup_bcast ? 2 : 1] / ts_src1, ne10_padded, ne11_flat, dedup_bcast ? n_expert_used : 0, stream);
+            CUDA_CHECK(cudaGetLastError());
             h100_mxpp_launch<false>((const block_mxfp4 *) src0_d, (const block_q8_1_mmq *) args.y, args.ids_dst,
                 args.tile_spec, out, ne01, ne00, ne_get_rows, s1, ntj, stream);
             if (check) {
+                quantize_generic();
                 ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
                 std::vector<float> a(ggml_nelements(dst)), b(a.size());
                 CUDA_CHECK(cudaMemcpyAsync(a.data(), dst_d, ggml_nbytes(dst), cudaMemcpyDeviceToHost, stream));
@@ -456,6 +460,7 @@ void ggml_cuda_mul_mat_q(
         }
     }
 #endif
+    quantize_generic();
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
@@ -509,8 +514,7 @@ bool ggml_cuda_h100_mx_gate(ggml_backend_cuda_context & ctx, ggml_tensor * up, g
         ggml_cuda_launch_mm_ids_helper((const int *) ids->data, inverse.get(), destinations.get(), specs.get(),
             E, n, U, 1, J, ids->nb[1]/sizeof(int), 1, true, glu->data, m, m, m*U, glu->type, stream);
         CUDA_CHECK(cudaGetLastError());
-        quantize_scatter_mmq_q8_1_cuda(y->data, y->type, inverse.get(), activation.get(), x->type,
-            K, K, K, n, count, U, stream);
+        ggml_cuda_h100_mxpp_quant(y->data, y->type, inverse.get(), activation.get(), K, K, K, count, U, stream);
         CUDA_CHECK(cudaGetLastError());
         h100_mxpp_launch<true>((const block_mxfp4 *) x->data, activation.get(), destinations.get(), specs.get(),
             (float *) glu->data, m, K, count, m, ntj, stream, (const block_mxfp4 *) gate->src[0]->data,

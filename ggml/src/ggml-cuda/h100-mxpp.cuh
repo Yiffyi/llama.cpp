@@ -1,4 +1,5 @@
 #pragma once
+#include "h100-fp4.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "unary.cuh"
@@ -127,7 +128,7 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
                 // four bytes of packed nibbles occupy the next word.
                 d[b][l]            = ggml_cuda_e8m0_to_fp32(uint8_t((uint32_t) *w >> ((off & 3) * 8))) * .5f;
                 const unsigned raw = __funnelshift_rc(w[tx % 4], w[(tx % 4) + 1], 8 * ((off & 3) + 1));
-                const auto     val = get_int_from_table_16(raw, kvalues_mxfp4);
+                const auto     val = h100_fp4_decode8<true>(raw);
                 aa[b].x[l]         = val.x;
                 aa[b].x[l + 2]     = val.y;
             }
