@@ -1,7 +1,9 @@
 """OpenAI-compatible HTTP tests. No real tools or user data are used."""
 
+import argparse
 import json
-import sys
+import time
+from pathlib import Path
 
 from measure import api, clk, gpu, model, query, work
 
@@ -97,7 +99,7 @@ def tool_probe(tag):
         raise ValueError("A tool call or follow-up was incorrect")
 
 
-def context(tag, n):
+def context(tag, n, idle=0):
     p = work / (tag + ".json")
     # Build synthetic text; use /apply-template + /tokenize to measure real chat template overhead.
     text = "def compute_result(n, m): return (n * 11 + m) % 17\n" * ((n // 16) + 256)
@@ -137,6 +139,12 @@ def context(tag, n):
         raise RuntimeError(f"Could not construct a chat prompt of {n} tokens")
     result = []
     for label in ("cold", "followup", "second", "third"):
+        waited = 0
+        if label == "second" and idle:
+            print(f"Idle for {idle} seconds before the next turn", flush=True)
+            t0 = clk()
+            time.sleep(idle)
+            waited = round(clk() - t0, 3)
         row, msg = query(
             label,
             {
@@ -147,11 +155,13 @@ def context(tag, n):
             },
             True,
         )
-        row.update(correct=key in msg["content"], free=gpu())
+        row.update(correct=key in msg["content"], free=gpu(), idle_seconds=waited)
         result.append(row)
         p.write_text(json.dumps(result, indent=2) + "\n")
         if label == "cold" and (row["prompt_n"] != n or row["cache_n"] != 0):
             raise RuntimeError(f"Unexpected prompt size in first turn: {row}")
+        if waited and row["cache_n"] < n - 64:
+            raise RuntimeError(f"Lost the initial prefix after {waited} s")
         if not row["correct"]:
             print("pin mismatch")
         msgs.extend(
@@ -163,7 +173,18 @@ def context(tag, n):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "tool":
-        tool_probe(sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", help="tool or a target number of prompt tokens")
+    parser.add_argument("tag")
+    parser.add_argument("--idle-seconds", type=int, default=0)
+    args = parser.parse_args()
+    if Path(args.tag).name != args.tag or args.idle_seconds < 0:
+        parser.error("Invalid result name or idle interval")
+    if args.mode == "tool":
+        if args.idle_seconds:
+            parser.error("Idle checks require a numeric prompt length")
+        tool_probe(args.tag)
+    elif args.mode.isdecimal():
+        context(args.tag, int(args.mode), args.idle_seconds)
     else:
-        context(sys.argv[2], int(sys.argv[1]))
+        parser.error("Use tool or a numeric prompt length")
