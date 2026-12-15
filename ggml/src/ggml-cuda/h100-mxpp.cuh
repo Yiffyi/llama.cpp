@@ -1,6 +1,6 @@
 #pragma once
-#include "h100-fp4.cuh"
 #include "cp-async.cuh"
+#include "h100-fp4.cuh"
 #include "mma.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -26,7 +26,7 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
                                  const block_mxfp4 * __restrict__ gate,
                                  float limit) {
 #if defined(CP_ASYNC_AVAILABLE)
-    constexpr int W = tail ? 4 : (wide ? 2 : 4), S = 2;
+    constexpr int W = (wide && !tail && J == 32) ? 2 : 4, S = 2;
     using namespace ggml_cuda_mma;
     using A         = tile<16, 8, int>;
     using B         = tile<8, 8, int>;
@@ -36,12 +36,19 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
     extern __shared__ int st_mxpp[];
     const int ix = blockIdx.x % (m / rows), iy = blockIdx.x / (m / rows), tx = threadIdx.x, tw = threadIdx.y,
               tid = tx + tw * 32;
+    // For the 576-wide down projection and the 80-column gate,
+    // constant strides simplify the shared-memory copies. The dispatcher
+    // checks both the shape and the destination layout.
+    if constexpr (J > 32 && (tail || J == 80)) {
+        m = stride_dst = paired ? 576 : 5120;
+        k              = paired ? 5120 : 576;
+    }
     ggml_cuda_pdl_sync();
-    const auto ts    = tiles[iy];
-    const int  width = ts.col_high - ts.col_low;
-    // The expert's final tile often has fewer than 32 assignments.
+    const auto ts     = tiles[iy];
+    const int  width  = ts.col_high - ts.col_low;
+    // The last tile of each expert can be partially filled.
     // Preserve complete MMA fragments but skip the unused groups of eight.
-    const int active = trim ? ((width + 7) & ~7) : J;
+    const int  active = trim ? ((width + 7) & ~7) : J;
     if (width <= 0 || ts.expert < 0) {
         return;
     }
@@ -126,7 +133,7 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
                 // Four consecutive 17-byte blocks start at byte offsets
                 // 0..3 in the first word. At offset 3 the first
                 // four bytes of packed nibbles occupy the next word.
-                d[b][l]            = ggml_cuda_e8m0_to_fp32(uint8_t((uint32_t) *w >> ((off & 3) * 8))) * .5f;
+                d[b][l]            = h100_fp4_scale(uint8_t((uint32_t) *w >> ((off & 3) * 8)));
                 const unsigned raw = __funnelshift_rc(w[tx % 4], w[(tx % 4) + 1], 8 * ((off & 3) + 1));
                 const auto     val = h100_fp4_decode8<true>(raw);
                 aa[b].x[l]         = val.x;
@@ -191,6 +198,44 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
 #endif
 }
 
+// Use wider tiles only after the original MMQ grid passed the full-K
+// check. This changes neither the order of a dot product nor its K split.
+static int h100_mxpp_width(int n) {
+    static const int width = [] {
+        const char * v = getenv("H100_MX_J");
+        const char * w = getenv("H100_MX_WIDE");
+        const char * t = getenv("H100_MX_TRIM");
+        return v && w && atoi(w) && t && atoi(t) == 1 ? atoi(v) : 32;
+    }();
+    if (width == 80 && n >= 3072) {
+        return 80;
+    }
+    return n >= 1024 && (width == 48 || width == 80) ? 48 : 32;
+}
+
+template <int J, bool paired>
+static void h100_mxpp_wider(const block_mxfp4 *               x,
+                            const block_q8_1_mmq *            y,
+                            const int *                       ids,
+                            const ggml_cuda_mm_id_tile_spec * tiles,
+                            float *                           dst,
+                            int                               m,
+                            int                               k,
+                            int                               stride_y,
+                            int                               stride_dst,
+                            int                               ntj,
+                            cudaStream_t                      stream,
+                            const block_mxfp4 *               gate,
+                            float                             limit) {
+    constexpr int    warps = 4;
+    constexpr int    rows  = paired ? 32 : 64;
+    constexpr int    pitch = paired ? 20 : 24;
+    constexpr size_t smem  = 2 * (warps * 16 * pitch + J * 36) * sizeof(int);
+    static_assert(smem <= 48 * 1024);
+    h100_mxpp<J, paired, true, !paired, true><<<ntj *(m / rows), dim3(32, warps), smem, stream>>>(
+        x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+}
+
 template <bool paired>
 static void h100_mxpp_launch(const block_mxfp4 *               x,
                              const block_q8_1_mmq *            y,
@@ -202,6 +247,7 @@ static void h100_mxpp_launch(const block_mxfp4 *               x,
                              int                               stride_y,
                              int                               stride_dst,
                              int                               ntj,
+                             int                               width,
                              cudaStream_t                      stream,
                              const block_mxfp4 *               gate  = nullptr,
                              float                             limit = 0) {
@@ -213,7 +259,22 @@ static void h100_mxpp_launch(const block_mxfp4 *               x,
         const char * v = getenv("H100_MX_TRIM");
         return v && atoi(v) == 1;
     }();
-    if (k == 576) {
+    if (width != 32) {
+        GGML_ASSERT(m == stride_dst && (paired ? (k == 5120 && m == 576) : (k == 576 && m == 5120)) &&
+                    !((uintptr_t(x) | uintptr_t(gate)) & 15));
+        switch (width) {
+            case 48:
+                h100_mxpp_wider<48, paired>(x, y, ids, tiles, dst, m, k, stride_y, stride_dst, ntj, stream, gate,
+                                            limit);
+                break;
+            case 80:
+                h100_mxpp_wider<80, paired>(x, y, ids, tiles, dst, m, k, stride_y, stride_dst, ntj, stream, gate,
+                                            limit);
+                break;
+            default:
+                GGML_ABORT("unexpected MXFP4 tile width");
+        }
+    } else if (k == 576) {
         GGML_ASSERT(!paired && !(uintptr_t(x) & 15) && m == 5120);
         constexpr size_t smem = 2 * (64 * 24 + 32 * 36) * sizeof(int);
         if (trim) {

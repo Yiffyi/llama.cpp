@@ -1,5 +1,19 @@
 #pragma once
 
+// MXFP4 dots use doubled E2M1 integers. Form half of the E8M0 scale
+// directly in FP32, preserving the zero code (2^-127) and the NaN
+// encoding of CUDA's E8M0-to-BF16 conversion. Keep the multiplication
+// so the selected subnormal policy applies to both small exponents.
+static __device__ __forceinline__ float h100_fp4_scale(uint8_t code) {
+    const unsigned e = code;
+#if CUDART_VERSION >= 12080
+    const unsigned bits = e == 0xffu ? 0x7fff0000u : e << 23;
+#else
+    const unsigned bits = e << 23;
+#endif
+    return __uint_as_float(e == 0 ? 0x00400000u : bits) * 0.5f;
+}
+
 // PRMT in generic mode uses each selector's high bit to sign-extend its
 // source byte. All eight magnitudes of doubled E2M1 are below 128, so
 // this gives a zero byte for every negative input, including negative zero.

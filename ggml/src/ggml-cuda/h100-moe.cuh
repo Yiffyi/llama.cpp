@@ -13,9 +13,17 @@ static __device__ __forceinline__ void h100_unpack_weight(const block_mxfp4 * bl
     const uintptr_t  off   = (uintptr_t) block + 8 * p;
     const uint32_t * w     = (const uint32_t *) (off & ~uintptr_t(3));
     const int        shift = 8 * ((off & 3) + 1);
-    a                      = h100_fp4_decode8(__funnelshift_rc(w[0], w[1], shift));
-    b                      = h100_fp4_decode8(__funnelshift_rc(w[1], w[2], shift));
-    d                      = ggml_cuda_e8m0_to_fp32(block->e) * 0.5f;
+    a                      = h100_fp4_decode8<true>(__funnelshift_rc(w[0], w[1], shift));
+    b                      = h100_fp4_decode8<true>(__funnelshift_rc(w[1], w[2], shift));
+    d                      = h100_fp4_scale(block->e);
+}
+
+// Match the nibble order in registers, leaving the generic Q8_1 scratch
+// layout unchanged. A single activation serves both gate and up weights.
+// For the down projection the same four words feed all eight output rows.
+static __device__ __forceinline__ int4 h100_mx_activation(const int * q) {
+    return make_int4(__byte_perm(q[0], q[4], 0x5140), __byte_perm(q[1], q[5], 0x5140), __byte_perm(q[0], q[4], 0x7362),
+                     __byte_perm(q[1], q[5], 0x7362));
 }
 
 static __device__ __forceinline__ float h100_grouped_part(int2 a, int2 b, int4 q) {
@@ -31,7 +39,7 @@ static __device__ __forceinline__ float2 h100_dot_parts(const block_mxfp4 * bloc
     int2  a, b;
     h100_unpack_weight(block, p, d, a, b);
     const int * q = ((const int *) y->qs) + 2 * p;
-    return make_float2(d * __low2float(y->ds), h100_grouped_part(a, b, make_int4(q[0], q[1], q[4], q[5])));
+    return make_float2(d * __low2float(y->ds), h100_grouped_part(a, b, h100_mx_activation(q)));
 }
 
 static __device__ __forceinline__ float h100_dot_mx(const block_mxfp4 * block, const block_q8_1 * y, int p) {
@@ -238,7 +246,7 @@ static __device__ __forceinline__ void h100_mx_group_rows(const block_mxfp4 * __
 #pragma unroll
         for (int j = 0; j < J; ++j) {
             const int * q = ((const int *) (act[j] + k)->qs) + p * 2;
-            const int4  v = make_int4(q[0], q[1], q[4], q[5]);
+            const int4  v = h100_mx_activation(q);
             const float f = __low2float((act[j] + k)->ds);
             up[j] += (d[0] * f) * h100_grouped_part(a[0], b[0], v);
             gate[j] += (d[1] * f) * h100_grouped_part(a[1], b[1], v);
@@ -311,17 +319,15 @@ static __device__ __forceinline__ void h100_mx_group_down_rows(const block_mxfp4
         out[i]        = int((rows >> (8 * i)) & 255) - 1;
         act[i]        = y + out[i] * y_step;
         const int * q = ((const int *) (act[i] + k)->qs) + p * 2;
-        tail[i] =
-            make_float2(d * __low2float((act[i] + k)->ds), h100_grouped_part(a, b, make_int4(q[0], q[1], q[4], q[5])));
+        tail[i]       = make_float2(d * __low2float((act[i] + k)->ds), h100_grouped_part(a, b, h100_mx_activation(q)));
     }
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         h100_unpack_weight(x + j * 18 + first, p, d, a, b);
 #pragma unroll
         for (int i = 0; i < J; ++i) {
-            const int * q = ((const int *) (act[i] + first)->qs) + p * 2;
-            float       v =
-                (d * __low2float((act[i] + first)->ds)) * h100_grouped_part(a, b, make_int4(q[0], q[1], q[4], q[5]));
+            const int * q   = ((const int *) (act[i] + first)->qs) + p * 2;
+            float       v   = (d * __low2float((act[i] + first)->ds)) * h100_grouped_part(a, b, h100_mx_activation(q));
             const int   src = j * 4 + (lane & 3);
             const float td  = __shfl_sync(0xffffffff, tail[i].x, src);
             const float tv  = __shfl_sync(0xffffffff, tail[i].y, src);

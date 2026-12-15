@@ -349,15 +349,15 @@ void ggml_cuda_mul_mat_q(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
-    {
+    const auto prepare_ids = [&](int tile_width) {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+            ne02, ne12, n_expert_used, ne11, tile_width, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
-    }
+    };
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
@@ -434,7 +434,17 @@ void ggml_cuda_mul_mat_q(
                 CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
             }
             const bool check = fast_mx == 2 && capture == cudaStreamCaptureStatusNone &&
-                               ne12 <= 2112 && checks++ < 36;
+                               ne12 <= 4224 && checks++ < 36;
+            // Wider tiles need fewer specs. The tail is read only from
+            // the padded activation, never from ids_dst or the output.
+            int width = ne00 == 576 ? h100_mxpp_width(ne12) : J_best;
+            const int64_t blocks = (ne00 + QK8_1_MMQ - 1)/QK8_1_MMQ;
+            if (width > J_best && size_t(blocks*ne_get_rows + width)*sizeof(block_q8_1_mmq) > nbytes_src1_q8_1) {
+                width = J_best;
+            }
+            const int mx_ntj = (ne_get_rows + width - 1)/width + ne02;
+            GGML_ASSERT(mx_ntj <= ntj);
+            prepare_ids(width);
             auto * out = (float *) dst_d;
             if (check) {
                 CUDA_CHECK(cudaMalloc(&out, ggml_nbytes(dst)));
@@ -444,8 +454,11 @@ void ggml_cuda_mul_mat_q(
                 src1->nb[dedup_bcast ? 2 : 1] / ts_src1, ne10_padded, ne11_flat, dedup_bcast ? n_expert_used : 0, stream);
             CUDA_CHECK(cudaGetLastError());
             h100_mxpp_launch<false>((const block_mxfp4 *) src0_d, (const block_q8_1_mmq *) args.y, args.ids_dst,
-                args.tile_spec, out, ne01, ne00, ne_get_rows, s1, ntj, stream);
+                args.tile_spec, out, ne01, ne00, ne_get_rows, s1, mx_ntj, width, stream);
             if (check) {
+                if (width != J_best) {
+                    prepare_ids(J_best);
+                }
                 quantize_generic();
                 ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
                 std::vector<float> a(ggml_nelements(dst)), b(a.size());
@@ -460,6 +473,7 @@ void ggml_cuda_mul_mat_q(
         }
     }
 #endif
+    prepare_ids(J_best);
     quantize_generic();
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
@@ -507,20 +521,23 @@ bool ggml_cuda_h100_mx_gate(ggml_backend_cuda_context & ctx, ggml_tensor * up, g
 
     const auto stream = ctx.stream();
     {
+        const int width = m == 576 && !((uintptr_t(x->data) | uintptr_t(gate->src[0]->data)) & 15) ?
+            h100_mxpp_width(n) : J;
+        const int mx_ntj = (count + width - 1)/width + E;
         ggml_cuda_pool_alloc<int32_t> inverse(ctx.pool(), count);
-        ggml_cuda_pool_alloc<int32_t> destinations(ctx.pool(), count + J - 1);
-        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> specs(ctx.pool(), ntj);
-        ggml_cuda_pool_alloc<block_q8_1_mmq> activation(ctx.pool(), count*(K/QK8_1_MMQ) + J);
+        ggml_cuda_pool_alloc<int32_t> destinations(ctx.pool(), count + width - 1);
+        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> specs(ctx.pool(), mx_ntj);
+        ggml_cuda_pool_alloc<block_q8_1_mmq> activation(ctx.pool(), count*(K/QK8_1_MMQ) + width);
         ggml_cuda_launch_mm_ids_helper((const int *) ids->data, inverse.get(), destinations.get(), specs.get(),
-            E, n, U, 1, J, ids->nb[1]/sizeof(int), 1, true, glu->data, m, m, m*U, glu->type, stream);
+            E, n, U, 1, width, ids->nb[1]/sizeof(int), 1, true, glu->data, m, m, m*U, glu->type, stream);
         CUDA_CHECK(cudaGetLastError());
         ggml_cuda_h100_mxpp_quant(y->data, y->type, inverse.get(), activation.get(), K, K, K, count, U, stream);
         CUDA_CHECK(cudaGetLastError());
         h100_mxpp_launch<true>((const block_mxfp4 *) x->data, activation.get(), destinations.get(), specs.get(),
-            (float *) glu->data, m, K, count, m, ntj, stream, (const block_mxfp4 *) gate->src[0]->data,
+            (float *) glu->data, m, K, count, m, mx_ntj, width, stream, (const block_mxfp4 *) gate->src[0]->data,
             ggml_get_op_params_f32(glu, 3));
     }
-    if (mode == 2 && n <= 2112) {
+    if (mode == 2 && n <= 4224) {
         static std::atomic<int> checks{0};
         cudaStreamCaptureStatus capture;
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
