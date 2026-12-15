@@ -495,9 +495,27 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
+        // Common sampler prompt acceptance updates the recent-token buffer
+        // and the penalties window. Grammar and reasoning budget only see
+        // generated tokens. Keep the full path for unbounded and custom
+        // samplers, prompts with non-text positions and backend sampling.
+        static const bool bounded = [] {
+            const char * v = getenv("H100_SAMPLER_WINDOW");
+            return v && atoi(v) == 1;
+        }();
+        static const auto standard = common_params_sampling{}.samplers;
+        const auto & p = task->params.sampling;
+        int start = 0;
+        if (bounded && !prompt.tokens.has_mtmd && task->type == SERVER_TASK_TYPE_COMPLETION &&
+            p.samplers == standard && p.mirostat == 0 && !p.backend_sampling &&
+            p.dry_multiplier == 0.0f && p.penalty_last_n >= 0) {
+            const int keep = std::max({32, p.n_prev, p.penalty_last_n});
+            start = std::max(0, (int) prompt.tokens.size() - keep);
+        }
+
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        for (int i = start; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
@@ -1872,13 +1890,74 @@ private:
         }
     }
 
+    // Rendering a generated chat turn can split the same visible bytes
+    // differently. In this case avoid saving a redundant full branch to
+    // RAM, but still use the real token IDs to find the rollback point.
+    bool same_answer_text(const server_slot & slot, const server_task & task) const {
+        static const bool enabled = [] {
+            const char * v = getenv("H100_CHAT_BRANCH");
+            return v && atoi(v) == 1;
+        }();
+        const auto & old = slot.prompt.tokens;
+        const auto & cur = task.tokens;
+        if (!enabled || task.params.res_type != TASK_RESPONSE_TYPE_OAI_CHAT ||
+            !task.params.cache_prompt || task.type != SERVER_TASK_TYPE_COMPLETION ||
+            task.is_child() || task.is_parent() || old.has_mtmd || cur.has_mtmd ||
+            old.size() == 0 || cur.size() <= old.size() || !slot.task_prev ||
+            slot.task_prev->params.res_type != TASK_RESPONSE_TYPE_OAI_CHAT ||
+            !are_lora_equal(slot.prompt.lora, get_task_lora(task))) {
+            return false;
+        }
+
+        const size_t first = old.get_common_prefix(cur);
+        if (first < slot.task_prev->tokens.size() || first == 0 || first >= old.size() || old.size() - first > 32768) {
+            return false;
+        }
+
+        auto append = [&](llama_token id, std::string & s) {
+            if (id < 0 || id >= llama_vocab_n_tokens(vocab) ||
+                llama_vocab_is_control(vocab, id) || llama_vocab_is_eog(vocab, id)) {
+                return false;
+            }
+            const auto piece = common_token_to_piece(vocab, id, false);
+            s += piece;
+            return !piece.empty();
+        };
+        std::string a;
+        std::string b;
+        size_t j = first;
+        for (size_t i = first; i < old.size(); ++i) {
+            const size_t matched = a.size();
+            if (!append(old[i], a)) {
+                return false;
+            }
+            while (b.size() < a.size()) {
+                if (j >= cur.size() || !append(cur[j++], b)) {
+                    return false;
+                }
+            }
+            if (b.compare(matched, a.size() - matched, a, matched, a.size() - matched) != 0) {
+                return false;
+            }
+            if (a.size() == b.size()) {
+                a.clear();
+                b.clear();
+            }
+        }
+        SLT_TRC(slot, "matching text prefix after re-tokenization (shared = %zu, old tail = %zu, new tail = %zu)\n",
+                first, old.size() - first, j - first);
+        return true;
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (!same_answer_text(slot, task)) {
+            slot.prompt_save(*prompt_cache);
+        }
 
         const auto lora = get_task_lora(task);
 

@@ -18,7 +18,9 @@
 #include <deque>
 #include <forward_list>
 #include <limits>
+#include <list>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2199,6 +2201,71 @@ struct llama_vocab::impl {
 
     std::unique_ptr<llm_tokenizer> tokenizer;
 
+    // Cache only complete raw fragments after special-token partitioning.
+    // Reusing token IDs for an arbitrary text prefix would miss BPE merges
+    // across the boundary. Keep entries local to one vocabulary.
+    struct bpe_fragment {
+        std::string text;
+        std::vector<llama_token> ids;
+
+        size_t bytes() const {
+            return text.capacity() + ids.capacity() * sizeof(llama_token);
+        }
+    };
+    mutable std::list<bpe_fragment> bpe_cache;
+    mutable std::mutex bpe_mutex;
+    mutable size_t bpe_bytes = 0;
+
+    void tokenize_fragment(llm_tokenizer_bpe_session & session, std::string & text,
+                           std::vector<llama_token> & output) const {
+        static const size_t limit = []() -> size_t {
+            const char * v = std::getenv("H100_BPE_CACHE_MIB");
+            const int mib = v ? std::atoi(v) : 0;
+            return mib >= 1 && mib <= 128 ? size_t(mib) * 1024 * 1024 : 0;
+        }();
+        if (limit == 0 || pre_type != LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM || tokenizer_model != "gpt2" ||
+                text.size() < 2048 || text.size() > limit) {
+            session.tokenize(text, output);
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(bpe_mutex);
+            for (auto it = bpe_cache.begin(); it != bpe_cache.end(); ++it) {
+                if (it->text == text) {
+                    output.insert(output.end(), it->ids.begin(), it->ids.end());
+                    bpe_cache.splice(bpe_cache.begin(), bpe_cache, it);
+                    return;
+                }
+            }
+        }
+
+        // Do the expensive work without holding the lock.
+        const size_t begin = output.size();
+        session.tokenize(text, output);
+        if (text.size() + (output.size() - begin) * sizeof(llama_token) > limit) {
+            return;
+        }
+        bpe_fragment entry{std::move(text), std::vector<llama_token>(output.begin() + begin, output.end())};
+        const size_t bytes = entry.bytes();
+        if (bytes > limit) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(bpe_mutex);
+        for (const auto & other : bpe_cache) {
+            if (entry.text == other.text) {
+                return;
+            }
+        }
+        while (bpe_bytes + bytes > limit || bpe_cache.size() >= 512) {
+            bpe_bytes -= bpe_cache.back().bytes();
+            bpe_cache.pop_back();
+        }
+        bpe_cache.emplace_front(std::move(entry));
+        bpe_bytes += bytes;
+    }
+
     std::vector<char> precompiled_charsmap;
 
     impl(const llama_vocab & vocab) : vocab(vocab) {
@@ -3942,7 +4009,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        session->tokenize(text, output);
+                        tokenize_fragment(*session, text, output);
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         session->append(fragment.token, output);
                     }
