@@ -110,6 +110,8 @@ On SM90, `H100_MXPP` uses an integer MMA kernel for the model's 32-column MXFP4 
 
 `H100_TOPK` selects IDs in one thread block per query for common widths and scans wide radix histograms in parallel. It uses the existing ordered float keys and resolves ties by ascending column ID. `H100_TOPK=2` compares selected sets with the reference radix implementation on uncaptured launches.
 
+`H100_POOL8` takes the maximum of eight scores and pins the latest visible block in the same kernel. For long sequences, `H100_SHORTLIST` sorts the selected 2,048 candidate blocks, scores just their 16,384 keys in block order, then converts the chosen 512 offsets to absolute cache rows. Sorting preserves the tie break by original row ID. Both switches accept a diagnostic value of `2` to check the pooled scores or selected row IDs on the GPU. A mismatch triggers a device trap. Run these checks on a test server with enough memory for both paths.
+
 `H100_SORT` sorts 512 selected row IDs per query directly in integer registers and shared memory. `H100_BLOCK_F32` distributes the three-query mix projection over more blocks and reuses router weights. Set either variable to 2 to run in-process comparisons with the original kernels on uncaptured launches.
 
 `H100_FA64` gathers the original and compressed K/V rows directly into shared memory on 132-SM Hopper GPUs. It applies to 512-wide attention with up to six query positions, 16 local heads and a shared selection mask. Set it to 2 to compare selected outputs byte for byte with the explicit gather and ordinary attention. The shorter attention path leaves both KV caches and the checkpoint format unchanged.
