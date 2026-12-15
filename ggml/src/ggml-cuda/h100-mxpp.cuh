@@ -12,7 +12,7 @@
 // interleaved exponent and nibble bytes without a global repack. The
 // weight and matching Q8_1 activation stay in shared memory, and all
 // 32-element dot products accumulate in the same order as generic MMQ.
-template <int J, bool paired, bool wide, bool tail = false>
+template <int J, bool paired, bool wide, bool tail = false, bool trim = false>
 static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
                                  const block_q8_1_mmq * __restrict__ y,
                                  const int * __restrict__ ids,
@@ -38,6 +38,9 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
     ggml_cuda_pdl_sync();
     const auto ts    = tiles[iy];
     const int  width = ts.col_high - ts.col_low;
+    // The expert's final tile often has fewer than 32 assignments.
+    // Preserve complete MMA fragments but skip the unused groups of eight.
+    const int active = trim ? ((width + 7) & ~7) : J;
     if (width <= 0 || ts.expert < 0) {
         return;
     }
@@ -87,7 +90,7 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
 #    pragma unroll
             for (int j = 0; j < ys / 4; j += W * 32) {
                 const int v = tid + j;
-                if (v < ys / 4) {
+                if (v < 9 * active) {
                     cp_async_cg_16<0>(addr + 4 * xs + 16 * v, act + 4 * v);
                 }
             }
@@ -131,6 +134,9 @@ static __global__ void h100_mxpp(const block_mxfp4 * __restrict__ x,
         }
 #    pragma unroll
         for (int j = 0; j < J / 8; j++) {
+            if (j * 8 >= active) {
+                continue;
+            }
 #    pragma unroll
             for (int b = 0; b < 4; b++) {
                 if (tail && b >= 2 && i == 4) {
@@ -202,15 +208,29 @@ static void h100_mxpp_launch(const block_mxfp4 *               x,
         const char * v = getenv("H100_MX_WIDE");
         return v && atoi(v);
     }();
+    static const bool trim = [] {
+        const char * v = getenv("H100_MX_TRIM");
+        return v && atoi(v) == 1;
+    }();
     if (k == 576) {
         GGML_ASSERT(!paired && !(uintptr_t(x) & 15) && m == 5120);
         constexpr size_t smem = 2 * (64 * 24 + 32 * 36) * sizeof(int);
-        h100_mxpp<32, false, true, true><<<ntj *(m / 64), dim3(32, 4), smem, stream>>>(
-            x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+        if (trim) {
+            h100_mxpp<32, false, true, true, true><<<ntj *(m / 64), dim3(32, 4), smem, stream>>>(
+                x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+        } else {
+            h100_mxpp<32, false, true, true><<<ntj *(m / 64), dim3(32, 4), smem, stream>>>(
+                x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+        }
     } else if (wide && !((uintptr_t(x) | uintptr_t(gate)) & 15)) {
         constexpr size_t smem = 2 * (32 * 20 + 32 * 36) * sizeof(int);
-        h100_mxpp<32, paired, true><<<ntj *(m / (paired ? 16 : 32)), dim3(32, 2), smem, stream>>>(
-            x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+        if (trim) {
+            h100_mxpp<32, paired, true, false, true><<<ntj *(m / (paired ? 16 : 32)), dim3(32, 2), smem, stream>>>(
+                x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+        } else {
+            h100_mxpp<32, paired, true><<<ntj *(m / (paired ? 16 : 32)), dim3(32, 2), smem, stream>>>(
+                x, y, ids, tiles, dst, m, k, stride_y, stride_dst, gate, limit);
+        }
     } else {
         constexpr size_t smem = 2 * (64 * 17 + 32 * 36) * sizeof(int);
         h100_mxpp<32, paired, false><<<ntj *(m / (paired ? 32 : 64)), dim3(32, 4), smem, stream>>>(

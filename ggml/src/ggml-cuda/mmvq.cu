@@ -1280,6 +1280,10 @@ static void mul_mat_vec_q_moe_launch(
             const char * v = getenv("H100_DMOE");
             return v ? atoi(v) : 0;
         }();
+        static const bool group_down = [] {
+            const char * v = getenv("H100_GROUP_DOWN");
+            return v && atoi(v) == 1;
+        }();
         static const bool group_gate = [] {
             const char * v = getenv("H100_GROUP_GATE");
             return v && atoi(v) == 1;
@@ -1350,6 +1354,17 @@ static void mul_mat_vec_q_moe_launch(
             } else if (ncols_x == 512) {
                 h100_mx_moe<2, 512, false><<<dim3(nrows_x/2, 6), block_dims, 0, stream>>>(
                     (const block_mxfp4 *) vx, nullptr, (const block_q8_1 *) vy, ids, result, nrows_x, stride_channel_y, ids_stride, 0.0f);
+            } else if (ncols_x == 576 && group_down && (ncols_dst == 3 || ncols_dst == 6)) {
+                const auto grouped = [&](auto size) {
+                    constexpr int n = decltype(size)::value;
+                    h100_mx_group_down<n><<<dim3(160, 6*n), dim3(32, 4), 0, stream>>>(
+                        (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, stride_channel_y, ids_stride);
+                };
+                if (ncols_dst == 6) {
+                    grouped(std::integral_constant<int, 6>());
+                } else {
+                    grouped(std::integral_constant<int, 3>());
+                }
             } else if (ncols_x == 576) {
                 h100_mx_down576<6><<<dim3(320, 6*ncols_dst), dim3(32, 4), 0, stream>>>(
                         (const block_mxfp4 *) vx, (const block_q8_1 *) vy, ids, result, ids_stride, stride_channel_y);

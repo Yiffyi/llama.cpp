@@ -283,3 +283,98 @@ static __global__ void h100_mx_group_gate(const block_mxfp4 * __restrict__ x,
         h100_mx_group_rows<1>(x + off, g + off, y, rows, dst + row, m, y_step, limit);
     }
 }
+
+// A 576-wide down projection contains sixteen full warp lanes of
+// half-block pairs plus a two-block tail. Eight rows give each lane
+// exactly one tail half-block. Reuse each unpacked row for up to three
+// positions that routed to the same expert.
+template <int J>
+static __device__ __forceinline__ void h100_mx_group_down_rows(const block_mxfp4 * __restrict__ x,
+                                                               const block_q8_1 * __restrict__ y,
+                                                               unsigned rows,
+                                                               float * __restrict__ dst,
+                                                               int y_step) {
+    const int          lane  = threadIdx.x;
+    const int          p     = lane & 1;
+    const int          first = lane / 2;
+    const block_q8_1 * act[J];
+    int                out[J];
+    float              acc[J][8];
+    float2             tail[J];
+    const int          other = lane / 4, k = 16 + (first & 1);
+    float              d;
+    int2               a, b;
+    h100_unpack_weight(x + other * 18 + k, p, d, a, b);
+#pragma unroll
+    for (int i = 0; i < J; ++i) {
+        out[i]        = int((rows >> (8 * i)) & 255) - 1;
+        act[i]        = y + out[i] * y_step;
+        const int * q = ((const int *) (act[i] + k)->qs) + p * 2;
+        tail[i] =
+            make_float2(d * __low2float((act[i] + k)->ds), h100_grouped_part(a, b, make_int4(q[0], q[1], q[4], q[5])));
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        h100_unpack_weight(x + j * 18 + first, p, d, a, b);
+#pragma unroll
+        for (int i = 0; i < J; ++i) {
+            const int * q = ((const int *) (act[i] + first)->qs) + p * 2;
+            float       v =
+                (d * __low2float((act[i] + first)->ds)) * h100_grouped_part(a, b, make_int4(q[0], q[1], q[4], q[5]));
+            const int   src = j * 4 + (lane & 3);
+            const float td  = __shfl_sync(0xffffffff, tail[i].x, src);
+            const float tv  = __shfl_sync(0xffffffff, tail[i].y, src);
+            if (lane < 4) {
+                v += td * tv;
+            }
+            acc[i][j] = v;
+        }
+    }
+    // Keep one copy of each partial sum instead of replicating it in
+    // both halves of the warp. The other half reduces a different row.
+    // The XOR distances 16, 8, 4, 2, 1 and FP32 order stay unchanged.
+#pragma unroll
+    for (int i = 0; i < J; i++) {
+#pragma unroll
+        for (int jump = 16; jump >= 4; jump /= 2) {
+#pragma unroll
+            for (int z = 0; z < jump / 4; z++) {
+                const bool  side = lane & jump;
+                const float u = acc[i][z], v = acc[i][z + jump / 4];
+                const float local = side ? v : u, remote = side ? u : v;
+                acc[i][z] = local + __shfl_xor_sync(0xffffffff, remote, jump);
+            }
+        }
+        const float v = warp_reduce_sum<4>(acc[i][0]);
+        if (lane % 4 == 0) {
+            dst[out[i] * 5120 + lane / 4] = v;
+        }
+    }
+}
+
+template <int N>
+static __global__ void h100_mx_group_down(const block_mxfp4 * __restrict__ x,
+                                          const block_q8_1 * __restrict__ y,
+                                          const int * __restrict__ ids,
+                                          float * __restrict__ dst,
+                                          int y_step,
+                                          int id_stride) {
+    const int slot   = blockIdx.y;
+    const int expert = ids[(slot / 6) * id_stride + slot % 6];
+    const int row    = (blockIdx.x * 4 + threadIdx.y) * 8;
+    if (expert < 0) {
+        if (threadIdx.x < 8) {
+            dst[slot * 5120 + row + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+    const unsigned rows = h100_mx_group<N>(ids, id_stride, slot, expert);
+    const int      off  = (expert * 5120 + row) * 18;
+    if (rows >= 65536) {
+        h100_mx_group_down_rows<3>(x + off, y, rows, dst + row, y_step);
+    } else if (rows >= 256) {
+        h100_mx_group_down_rows<2>(x + off, y, rows, dst + row, y_step);
+    } else if (rows) {
+        h100_mx_group_down_rows<1>(x + off, y, rows, dst + row, y_step);
+    }
+}
