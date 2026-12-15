@@ -1593,14 +1593,15 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
-void llama_context::set_embeddings_layer_inp_dev(bool value) {
+void llama_context::set_embeddings_layer_inp_dev(bool value, uint32_t window) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
-    if (cparams.embeddings_layer_inp_dev != value) {
+    if (cparams.embeddings_layer_inp_dev != value || layer_inp_window != window) {
         sched_need_reserve = true;
     }
 
     cparams.embeddings_layer_inp_dev = value;
+    layer_inp_window = window;
 
     layer_inp_dev_alloc();
 }
@@ -1638,6 +1639,7 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
 
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
+    layer_inp_rows.clear();
 
     layer_inp_dev     = nullptr;
     layer_inp_dev_dev = nullptr;
@@ -1664,7 +1666,11 @@ void llama_context::layer_inp_dev_alloc() {
     };
     ctx_layer_inp_dev.reset(ggml_init(params));
 
-    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
+    uint32_t n_rows = cparams.n_batch;
+    if (layer_inp_window > 0 && !cparams.kv_unified) {
+        n_rows = std::min<uint64_t>(n_rows, uint64_t(layer_inp_window)*cparams.n_seq_max);
+    }
+    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, n_rows);
     ggml_set_name(layer_inp_dev, "layer_inp_dev");
 
     layer_inp_dev_dev = model.dev_output();
@@ -1690,6 +1696,25 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
     }
+}
+
+bool llama_context::layer_inp_prepare(const llama_batch_ext & batch) {
+    layer_inp_rows.clear();
+    if (batch.tokens.size() <= (size_t) layer_inp_dev->ne[1]) {
+        return true;
+    }
+    if (layer_inp_window > 0 && (uint32_t) batch.n_seq_max <= cparams.n_seq_max && batch.get_layer_inp_rows(layer_inp_window, layer_inp_rows)) {
+        return true;
+    }
+
+    // Keep the full layout from here on for batches that cannot be compacted.
+    if (ev_layer_inp_read_recorded) {
+        ggml_backend_event_synchronize(ev_layer_inp_read.get());
+    }
+    // A new tensor address invalidates cached reader graphs.
+    auto old_ctx = std::move(ctx_layer_inp_dev);
+    set_embeddings_layer_inp_dev(true, 0);
+    return layer_inp_dev != nullptr;
 }
 
 bool llama_context::h_nextn_dev_alloc() {
@@ -1961,6 +1986,14 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    if (!layer_inp_rows.empty()) {
+        auto & rows = ubatch.data->layer_inp_rows;
+        rows.resize(ubatch.n_tokens);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            rows[i] = layer_inp_rows[ubatch.data->batch_idxs[i]];
+        }
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2070,6 +2103,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     const uint32_t n_tokens = balloc->get_n_tokens();
+
+    if (layer_inp_dev && !layer_inp_prepare(batch_inp)) {
+        return -2;
+    }
 
     // [TAG_NO_CACHE_PAD]
     // TODO: add new split mode where we pad the input sequences so that ubatch.equal_seqs == true
@@ -2372,6 +2409,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (has_embd_row && !balloc->map_embd_rows(cparams.ctx_other->layer_inp_rows, cparams.ctx_other->layer_inp_dev->ne[1])) {
+        return -1;
+    }
+
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -2394,6 +2435,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (balloc->get_n_spans() > n_spans_max) {
         LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
         return -1;
+    }
+
+    if (layer_inp_dev && !layer_inp_prepare(batch_inp)) {
+        return -2;
     }
 
     // a span cannot be split over two ubatches
@@ -4946,6 +4991,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
+}
+
+void llama_set_embeddings_layer_inp_dev_window(llama_context * ctx, uint32_t window) {
+    ctx->set_embeddings_layer_inp_dev(true, window);
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {

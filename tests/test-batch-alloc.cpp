@@ -110,6 +110,60 @@ struct batch_builder {
     }
 };
 
+static void test_layer_inp_rows(testing & t) {
+    batch_builder bb(2, nullptr, 3, 1, 10);
+    std::vector<int32_t> rows;
+
+    // Different sequence lengths and a gap in the sequence IDs.
+    for (int i = 0; i < 5; ++i) {
+        bb.add_tok(1, 27 + i, 2, false);
+    }
+    bb.add_tok(2, 0, 0, false);
+    t.assert_true(bb.b.get_layer_inp_rows(2, rows));
+    t.assert_true(rows == std::vector<int32_t>({-1, -1, -1, 0, 1, 2}));
+
+    llama_vocab vocab;
+    llama_batch_allocr ba(1);
+    batch_builder draft;
+    for (int i : { 5, 3, 4 }) {
+        const int32_t idx = draft.b.add_token(0);
+        t.assert_true(draft.b.set_token_embd_row(idx, i));
+        t.assert_true(draft.b.set_token_pos(idx, &idx));
+    }
+    t.assert_true(ba.init(draft.b, vocab, false));
+    t.assert_true(ba.map_embd_rows(rows, 3));
+    const auto first = ba.split_simple(2);
+    t.assert_equal(2, first.embd_row[0]);
+    t.assert_equal(0, first.embd_row[1]);
+    t.assert_equal(1, ba.split_simple(2).embd_row[0]);
+
+    for (int i : { 2, 6 }) {
+        draft.b.clear();
+        const int32_t idx = draft.b.add_token(0);
+        t.assert_true(draft.b.set_token_embd_row(idx, i));
+        t.assert_true(draft.b.set_token_pos(idx, &idx));
+        t.assert_true(ba.init(draft.b, vocab, false));
+        t.assert_true(!ba.map_embd_rows(rows, 3));
+    }
+
+    bb.add_tok(3, 32, 2, false);
+    t.assert_true(!bb.b.get_layer_inp_rows(2, rows));
+
+    bb.b.clear();
+    bb.add_tok(1, 0, 0, false);
+    bb.add_tok(2, 0, 0, false);
+    t.assert_true(!bb.b.get_layer_inp_rows(2, rows));
+
+    bb.b.clear();
+    bb.add_tok(1, 0, 0, false);
+    t.assert_true(bb.b.add_seq(0, 1));
+    t.assert_true(!bb.b.get_layer_inp_rows(2, rows));
+
+    bb.b.clear();
+    bb.add(0, {0}, false);
+    t.assert_true(!bb.b.get_layer_inp_rows(2, rows));
+}
+
 static void test_init(testing & t) {
     llama_vocab vocab;
 
@@ -1272,6 +1326,7 @@ int main(int argc, char ** argv) {
 
     t.test("init",           test_init);
     t.test("content_types",  test_content_types);
+    t.test("layer_inp_rows", test_layer_inp_rows);
     t.test("mixed",          test_mixed);
     t.test("compat",         test_compat);
     t.test("split",          test_split);

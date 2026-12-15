@@ -258,12 +258,31 @@ void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
 
     int64_t * data = (int64_t *) idxs->data;
+    if (src_idxs) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(src_idxs->buffer));
+        int32_t * src = (int32_t *) src_idxs->data;
+        int64_t j = 0;
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int32_t row = ubatch->data->layer_inp_rows[i];
+            if (row >= 0) {
+                src[j]  = i;
+                data[j] = row;
+                ++j;
+            }
+        }
+        GGML_ASSERT(j == idxs->ne[0]);
+        return;
+    }
+
     for (int64_t i = 0; i < n_tokens; ++i) {
         data[i] = ubatch->data->batch_idxs[i];
     }
 }
 
 bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
+    if (src_idxs) {
+        return idxs->ne[0] == params.ubatch.n_layer_inp_rows();
+    }
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
@@ -4726,9 +4745,17 @@ void llm_graph_context::build_layer_inp_dev() const {
         return;
     }
 
-    auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+    const int32_t n_rows = ubatch.n_layer_inp_rows();
+    if (n_rows == 0) {
+        return;
+    }
 
-    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+    if (n_rows > 0) {
+        inp->src_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
+        ggml_set_input(inp->src_idxs);
+    }
+    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_rows > 0 ? n_rows : n_tokens);
     ggml_set_input(inp->idxs);
 
     // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
@@ -4743,7 +4770,11 @@ void llm_graph_context::build_layer_inp_dev() const {
         GGML_ASSERT(src->ne[0] == n_embd);
 
         ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*n_embd*ggml_element_size(layer_inp_dev));
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->idxs));
+        src = ggml_reshape_2d(ctx0, src, n_embd, n_tokens);
+        if (inp->src_idxs) {
+            src = ggml_get_rows(ctx0, src, inp->src_idxs);
+        }
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, src, inp->idxs));
         col++;
     }
     GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);

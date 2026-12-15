@@ -12,6 +12,14 @@
 #include <algorithm>
 #include <sstream>
 
+int32_t llama_ubatch::n_layer_inp_rows() const {
+    if (!data || data->layer_inp_rows.empty()) {
+        return -1;
+    }
+    const auto & rows = data->layer_inp_rows;
+    return std::count_if(rows.begin(), rows.end(), [](int32_t row) { return row >= 0; });
+}
+
 std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatch) {
     std::vector<llama_ubatch_span> res;
     if (ubatch.span == nullptr) {
@@ -640,6 +648,21 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
     };
 
     return res;
+}
+
+bool llama_batch_allocr::map_embd_rows(const std::vector<int32_t> & rows, int64_t n_rows) {
+    for (int32_t & row : embd_row_vec) {
+        int32_t dst = row;
+        if (!rows.empty()) {
+            dst = (size_t) row < rows.size() ? rows[row] : -1;
+        }
+        if (dst < 0 || dst >= n_rows) {
+            LLAMA_LOG_ERROR("%s: layer input row %d is outside the retained window\n", __func__, row);
+            return false;
+        }
+        row = dst;
+    }
+    return true;
 }
 
 const llama_batch & llama_batch_allocr::get_batch() const {
@@ -1319,6 +1342,33 @@ llama_batch_ext::llama_batch_ext(
         n_vocab(n_vocab),
         n_pos_per_embd(n_pos_per_embd) {
     clear();
+}
+
+bool llama_batch_ext::get_layer_inp_rows(uint32_t window, std::vector<int32_t> & rows) const {
+    // The draft reads one contiguous range per sequence. Repeated positions can exceed the row budget.
+    rows.clear();
+    std::vector<int32_t> last(n_seq_max, -1);
+    for (int32_t i = 0; i < (int32_t) tokens.size(); ++i) {
+        const auto & t = tokens[i];
+        if (t.seq_ids.size() != 1 || t.has_embd || t.id == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+        const llama_seq_id id = *t.seq_ids.begin();
+        if (id < 0 || id >= n_seq_max || (last[id] >= 0 &&
+                (last[id] != i - 1 || t.pos[0] <= tokens[last[id]].pos[0]))) {
+            return false;
+        }
+        last[id] = i;
+    }
+
+    rows.assign(tokens.size(), -1);
+    int32_t row = 0;
+    for (int32_t i = 0; i < (int32_t) tokens.size(); ++i) {
+        if ((uint32_t) (last[*tokens[i].seq_ids.begin()] - i) < window) {
+            rows[i] = row++;
+        }
+    }
+    return true;
 }
 
 void llama_batch_ext::clear() {

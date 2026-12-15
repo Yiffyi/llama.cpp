@@ -1141,7 +1141,11 @@ protected:
 
             use_dev_features = opt.dev_features && ascending && (env == nullptr || atoi(env) != 0);
             if (use_dev_features) {
-                llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+                if (swa_bound > 0) {
+                    llama_set_embeddings_layer_inp_dev_window(ctx_tgt, swa_bound);
+                } else {
+                    llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+                }
                 use_dev_features = llama_supports_embd_row(ctx_dft);
                 if (!use_dev_features) {
                     llama_set_embeddings_layer_inp_dev(ctx_tgt, false);

@@ -124,7 +124,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
-    void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_dev(bool value, uint32_t window = 0);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -264,6 +264,7 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
+    bool layer_inp_prepare(const llama_batch_ext & batch);
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
@@ -480,7 +481,9 @@ private:
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
-    // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
+    // Device rows are batch indices unless the draft only needs a window.
+    uint32_t                layer_inp_window = 0;
+    std::vector<int32_t>    layer_inp_rows;
     ggml_context_ptr        ctx_layer_inp_dev;
     ggml_backend_buffer_ptr buf_layer_inp_dev;
     ggml_tensor *           layer_inp_dev = nullptr;

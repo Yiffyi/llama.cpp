@@ -183,7 +183,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * idxs = nullptr; // I64 [n_batch]
+    ggml_tensor * idxs     = nullptr; // I64 [n_rows]
+    ggml_tensor * src_idxs = nullptr; // I32 [n_rows] for a windowed layer input write
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -967,6 +968,10 @@ struct llm_graph_params {
         }
 
         if (!can_reuse_ubatch) {
+            return false;
+        }
+
+        if (layer_inp_dev && ubatch.n_layer_inp_rows() != other.ubatch.n_layer_inp_rows()) {
             return false;
         }
 

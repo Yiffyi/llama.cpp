@@ -78,6 +78,7 @@ struct llama_ubatch {
         std::vector<int8_t>         output;
         std::vector<int8_t>         type;
         std::vector<int32_t>        batch_idxs;  // original batch index for each token
+        std::vector<int32_t>        layer_inp_rows; // device row for each token, -1 if outside the draft window
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
@@ -87,6 +88,9 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // -1 for a full write, 0 to skip this ubatch
+    int32_t n_layer_inp_rows() const;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -159,6 +163,9 @@ struct llama_batch_ext {
 
     void clear();
 
+    // Map batch indices to the rows needed by a windowed draft. Return false if a full buffer is needed.
+    bool get_layer_inp_rows(uint32_t window, std::vector<int32_t> & rows) const;
+
     // add an entry with an undefined position
     // the caller must set it explicitly via set_token_pos()
     int32_t add_token(llama_seq_id seq_id);
@@ -186,6 +193,9 @@ public:
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
             bool output_all);
+
+    // Resolve device feature rows before splitting the batch.
+    bool map_embd_rows(const std::vector<int32_t> & rows, int64_t n_rows);
 
     const llama_batch & get_batch() const;
 
