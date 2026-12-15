@@ -4,6 +4,11 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-block-f32.cuh"
+#include "h100-q8-check.cuh"
+#endif
+
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -819,9 +824,38 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
-            mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
-                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+            const auto regular = [&](float * out) {
+                mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, out, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                    ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                    ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+            };
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            static const int fast = [] {
+                const char * v = getenv("H100_BLOCK_F32");
+                return v ? atoi(v) : 0;
+            }();
+            if (fast && !fusion && !ids && cc == GGML_CUDA_CC_HOPPER && ne1 == 3 &&
+                    ((ne00 == 20480 && ne01 == 24) || (ne00 == 5120 && ne01 == 384)) &&
+                    src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                    ne10 == ne00 && ne11 == 3 && ne0 == ne01 &&
+                    ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ((uintptr_t(src0_d) | uintptr_t(src1_d)) & 7) == 0) {
+                auto stream = ctx.stream();
+                auto launch = [&](float * out) {
+                    const auto * x = reinterpret_cast<const float2 *>(src0_d);
+                    const auto * y = reinterpret_cast<const float2 *>(src1_d);
+                    if (ne01 == 24) {
+                        h100_block_f32<20480, 24, 1><<<dim3(24, 3), 256, 0, stream>>>(x, y, out);
+                    } else {
+                        h100_block_f32<5120, 384, 3><<<384, 256, 0, stream>>>(x, y, out);
+                    }
+                };
+                h100_q8_dispatch(fast, "H100F32", ne00, ne01, dst_d, stream, launch, regular, 3);
+                return;
+            }
+#endif
+            regular(dst_d);
         } break;
         case GGML_TYPE_F16: {
             const half * src0_d = (const half *) src0->data;
