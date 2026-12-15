@@ -16007,6 +16007,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
     }
+    // Sparse indexer and candidate block selections. Exercise the cutoff
+    // across warp boundaries and the multi-block histogram path.
+    for (int n : {2048, 4096, 8192, 16384, 32768, 49152, 65536, 67584, 131072}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 3, 1, 1}, 512, true));
+        test_cases.emplace_back(new test_top_k_inf({n, 6, 1, 1}, 512));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192, 3, 1, 2}, 2048, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {17408, 6, 1, 1}, 2048, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {65536, 128, 1, 1}, 512, true));
+
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
 
