@@ -248,15 +248,28 @@ static __global__ void top_k_radix_gather(
     }
 }
 
-static void top_k_radix_cuda(
-        ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "h100-topk.cuh"
+#endif
+
+static void top_k_radix_cuda_impl(
+        ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream,
+        bool hopper) {
+    GGML_UNUSED(hopper);
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
     const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 1023) / 1024, 64);
     // each block of a row reads a contiguous range of whole tiles
     const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const bool direct = hopper && h100_topk_row_launch(src, dst, ncols, int(nrows), k, stream);
+    if (direct) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
 
     // chunk the rows to bound the histogram memory to 64 MB
     const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * NBINS * sizeof(int), nrows);
@@ -276,6 +289,12 @@ static void top_k_radix_cuda(
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (hopper) {
+                h100_radix_select<<<iter_nrows, 256, 0, stream>>>(histograms, states, blocks_per_row, shift);
+                continue;
+            }
+#endif
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }
@@ -287,6 +306,49 @@ static void top_k_radix_cuda(
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
     }
+}
+
+static void top_k_radix_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int mode = [] {
+        const char * v = getenv("H100_TOPK");
+        return v ? atoi(v) : 0;
+    }();
+    const bool hopper = (mode == 1 || mode == 2) && (k == 512 || k == 2048) && nrows >= 3 && nrows <= 65535 &&
+            ncols >= 2048 && ncols <= 262144 &&
+            ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_HOPPER) >= GGML_CUDA_CC_AMPERE &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER;
+    if (hopper && mode == 2) {
+        cudaStreamCaptureStatus capture;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        static std::atomic<int> checks[3][4]{};
+        const int width = (ncols > 8192) + (ncols > 32768) + (ncols > 65536);
+        const int rows = (nrows > 8) + (nrows > 256);
+        if (capture == cudaStreamCaptureStatusNone && nrows <= 4096 && checks[rows][width]++ < 16) {
+            // The reference gathers above-threshold columns using atomics.
+            // Only the selected IDs and the tie break are defined.
+            std::vector<int> a(nrows*k), b(a.size());
+            top_k_radix_cuda_impl(pool, src, dst, ncols, nrows, k, stream, false);
+            CUDA_CHECK(cudaMemcpyAsync(a.data(), dst, a.size()*sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemsetAsync(dst, 0xff, a.size()*sizeof(int), stream));
+            top_k_radix_cuda_impl(pool, src, dst, ncols, nrows, k, stream, true);
+            CUDA_CHECK(cudaMemcpyAsync(b.data(), dst, b.size()*sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (size_t i = 0; i < a.size(); i += k) {
+                std::sort(a.begin()+i, a.begin()+i+k);
+                std::sort(b.begin()+i, b.begin()+i+k);
+            }
+            GGML_ASSERT(a == b);
+            GGML_LOG_INFO("H100TOPK identical: n=%d rows=%d k=%d\n", ncols, (int) nrows, k);
+            return;
+        }
+    }
+#else
+    constexpr bool hopper = false;
+#endif
+    top_k_radix_cuda_impl(pool, src, dst, ncols, nrows, k, stream, hopper);
 }
 
 static void top_k_argsort_cuda(
