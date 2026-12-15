@@ -2,6 +2,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -241,6 +242,62 @@ int main() {
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+        }
+    }
+
+    // SWA window crossing the end of the ring, with and without a padded row map
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size = 8;
+        const uint32_t n_swa   = 3;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        llama_batch_allocr ba(1);
+
+        auto ubatch = ba.ubatch_reserve(6, 1);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            ubatch.pos[i]      = 10 + i;
+            ubatch.n_seq_id[i] = 1;
+            ubatch.seq_id[i]   = ubatch.seq_id_unq;
+        }
+
+        kv.apply_ubatch({ 0, 0, { 0 }, { { 6, 7, 0, 1, 2, 3 } } }, ubatch);
+
+        const llama_pos direct[kv_size] = { 12, 13, 14, 15, -1, -1, 10, 11 };
+        const llama_pos mapped[kv_size] = { 12, 13, 14, 15, 10, 11, -1, -1 };
+
+        for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+            for (bool indirect : { false, true }) {
+                ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+
+                llm_attn_mask mask;
+                mask.raw  = ggml_new_tensor_2d(ctx.get(), type, kv_size, ubatch.n_tokens);
+                mask.rows = indirect ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, kv_size) : nullptr;
+
+                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+                GGML_ASSERT(buf);
+
+                kv.set_input_attn_mask(mask, &ubatch, true);
+
+                const auto * f16 = (const ggml_fp16_t *) mask.raw->data;
+                const auto * f32 = (const float *)       mask.raw->data;
+                const auto * pos = indirect ? mapped : direct;
+
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    for (uint32_t c = 0; c < kv_size; ++c) {
+                        const llama_pos delta = ubatch.pos[i] - pos[c];
+                        const bool visible = pos[c] >= 0 && delta >= 0 && delta < (llama_pos) n_swa;
+
+                        const uint32_t idx   = i*kv_size + c;
+                        const float    value = type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(f16[idx]) : f32[idx];
+                        GGML_ASSERT(value == (visible ? 0.0f : -INFINITY));
+                    }
+                }
+            }
         }
     }
 
